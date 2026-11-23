@@ -1,5 +1,4 @@
 """Receiver panel: accepts TLS connections from a controller and injects input."""
-import ctypes
 import datetime
 import hmac
 import ipaddress
@@ -8,10 +7,10 @@ import queue
 import secrets
 import socket
 import ssl
+import sys
 import threading
-import time
 import tkinter as tk
-from ctypes import wintypes
+from contextlib import ExitStack
 from pathlib import Path
 from tkinter import ttk
 
@@ -19,28 +18,26 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
-from pynput import keyboard, mouse
-from pynput._util.win32 import KEYBDINPUT
-from pynput.mouse._win32 import INPUT, INPUT_union, MOUSEINPUT, SendInput
 
-from common import NUM_LOCK, PORT, SHIFT_KEYS, fingerprint, key_identity, messages, send
+from common import NUM_LOCK, PORT, fingerprint, key_identity, messages, send
+from ui import configure_window, fit_window
+
+if sys.platform == "win32":
+    from windows_input import WindowsReplay
+elif sys.platform == "linux":
+    import psutil
+
+    from linux_input import LinuxReplay
+
+BUTTON_NAMES = {"left", "right", "middle", "x1", "x2"}
 
 DATA = Path(__file__).resolve().parent / "receiver-data"
-USER32 = ctypes.windll.user32
-DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE = ctypes.c_void_p(-3)
-MONITOR_CALLBACK = ctypes.WINFUNCTYPE(
-    wintypes.BOOL, wintypes.HMONITOR, wintypes.HDC, ctypes.POINTER(wintypes.RECT), wintypes.LPARAM
-)
-MOVE_ABSOLUTE_ON_VIRTUAL_DESKTOP = MOUSEINPUT.MOVE | 0x8000 | 0x4000
-POINTER_IDLE_SECONDS = 0.030
-
-# DPI awareness contexts and monitor handles are pointer-sized on Windows.
-USER32.SetThreadDpiAwarenessContext.argtypes = (ctypes.c_void_p,)
-USER32.SetThreadDpiAwarenessContext.restype = ctypes.c_void_p
 
 
 def setup():
-    DATA.mkdir(exist_ok=True)
+    DATA.mkdir(mode=0o700, exist_ok=True)
+    if sys.platform == "linux":
+        DATA.chmod(0o700)
     cert, key, config = DATA / "cert.pem", DATA / "key.pem", DATA / "config.json"
     if not cert.exists() or not key.exists():
         private = rsa.generate_private_key(public_exponent=65537, key_size=2048)
@@ -72,6 +69,13 @@ def setup():
 
 
 def local_ips():
+    if sys.platform == "linux":
+        return sorted({
+            address.address
+            for addresses in psutil.net_if_addrs().values()
+            for address in addresses
+            if address.family == socket.AF_INET and not ipaddress.ip_address(address.address).is_loopback
+        })
     try:
         return sorted(
             {
@@ -84,97 +88,20 @@ def local_ips():
         return []
 
 
-class Pointer:
-    """Apply the controller's pixel deltas using absolute Windows mouse input."""
-
-    def __init__(self):
-        self.last_move = None
-
-    def sync(self):
-        point = wintypes.POINT()
-        clip = wintypes.RECT()
-        monitors = []
-
-        @MONITOR_CALLBACK
-        def collect_monitor(_monitor, _dc, bounds, _data):
-            rect = bounds.contents
-            monitors.append((rect.left, rect.top, rect.right, rect.bottom))
-            return True
-
-        if (
-            not USER32.GetPhysicalCursorPos(ctypes.byref(point))
-            or not USER32.GetClipCursor(ctypes.byref(clip))
-            or not USER32.EnumDisplayMonitors(None, None, collect_monitor, 0)
-            or not monitors
-        ):
-            raise OSError("Could not read receiver cursor or display bounds")
-
-        self.x, self.y = point.x, point.y
-        self.left = min(left for left, _, _, _ in monitors)
-        self.top = min(top for _, top, _, _ in monitors)
-        self.width = max(right for _, _, right, _ in monitors) - self.left
-        self.height = max(bottom for _, _, _, bottom in monitors) - self.top
-        self.bounds = []
-        for left, top, right, bottom in monitors:
-            left, top = max(left, clip.left), max(top, clip.top)
-            right, bottom = min(right, clip.right), min(bottom, clip.bottom)
-            if left < right and top < bottom:
-                self.bounds.append((left, top, right, bottom))
-        if not self.bounds:
-            raise OSError("Receiver cursor is confined outside its display bounds")
-
-    def move(self, dx, dy):
-        now = time.monotonic()
-        if self.last_move is None or now - self.last_move >= POINTER_IDLE_SECONDS:
-            self.sync()
-
-        # SendInput queues events. Keep the last target through a burst so the
-        # next delta still applies if Windows has yet to move the cursor there.
-        x, y = self.x + dx, self.y + dy
-        targets = (
-            (min(max(x, left), right - 1), min(max(y, top), bottom - 1))
-            for left, top, right, bottom in self.bounds
-        )
-        self.x, self.y = min(targets, key=lambda target: (target[0] - x)**2 + (target[1] - y)**2)
-
-        # Choose the center of each pixel's bin in the normalized 16-bit range.
-        event = INPUT(type=INPUT.MOUSE, value=INPUT_union(mi=MOUSEINPUT(
-            dx=(2 * (self.x - self.left) + 1) * 32768 // self.width,
-            dy=(2 * (self.y - self.top) + 1) * 32768 // self.height,
-            dwFlags=MOVE_ABSOLUTE_ON_VIRTUAL_DESKTOP,
-        )))
-        if SendInput(1, ctypes.byref(event), ctypes.sizeof(INPUT)) != 1:
-            raise OSError("Windows rejected mouse movement")
-        self.last_move = now
+def release_inputs(replay, held_keys, held_buttons):
+    replay.reset_pointer()
+    for identity, key in list(held_keys.items()):
+        replay.key(key, False)
+        del held_keys[identity]
+    for name in list(held_buttons):
+        replay.button(name, False)
+        held_buttons.remove(name)
 
 
-def replay_key(vk, scan, extended):
-    if vk == NUM_LOCK:
-        return keyboard.Key.num_lock.value
-    physical_shift = vk in SHIFT_KEYS and scan in (0x2A, 0x36)
-    physical_keypad = not extended and 0x47 <= scan <= 0x53
-    if physical_shift or physical_keypad:
-        # Preserve Shift's side and let the receiver interpret the physical keypad.
-        return keyboard.KeyCode.from_vk(vk, _scan=scan, _flags=KEYBDINPUT.SCANCODE)
-    return keyboard.KeyCode.from_vk(
-        vk, _scan=scan if scan <= 0xFF else 0,
-        _flags=KEYBDINPUT.EXTENDEDKEY if extended else 0,
-    )
-
-
-def serve_client(sock, secret, on_status=None):
-    kb, ms = keyboard.Controller(), mouse.Controller()
-    pointer = Pointer()
+def serve_client(sock, secret, on_status=None, replay=None):
     held_keys, held_buttons = {}, set()
-    buttons = {
-        "left": mouse.Button.left,
-        "right": mouse.Button.right,
-        "middle": mouse.Button.middle,
-        "x1": mouse.Button.x1,
-        "x2": mouse.Button.x2,
-    }
     authenticated = False
-    previous_dpi_context = None
+    resources = ExitStack()
     try:
         sock.settimeout(10)
         stream = messages(sock)
@@ -186,14 +113,14 @@ def serve_client(sock, secret, on_status=None):
         ):
             send(sock, {"type": "denied"})
             if on_status:
-                on_status("Authentication failed — waiting for controller")
+                on_status("Authentication failed - waiting for controller")
             return
+        if replay is None:
+            backend = WindowsReplay if sys.platform == "win32" else LinuxReplay
+            replay = resources.enter_context(backend())
         send(sock, {"type": "ok"})
         sock.settimeout(None)
         authenticated = True
-        previous_dpi_context = USER32.SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE)
-        if not previous_dpi_context:
-            raise OSError("Could not enable physical screen coordinates on the receiver")
         if on_status:
             on_status("Controller connected")
         for event in stream:
@@ -214,59 +141,55 @@ def serve_client(sock, secret, on_status=None):
                 if down and key is not None and vk == NUM_LOCK:
                     continue  # Toggle once per press, even when Windows repeats the key.
                 if key is None:
-                    key = replay_key(vk, scan, extended)
+                    key = replay.key_code(vk, scan, extended)
+                if key is None:
+                    continue
                 if down:
-                    kb.press(key)
                     held_keys[identity] = key
-                else:
-                    kb.release(key)
+                replay.key(key, down)
+                if not down:
                     held_keys.pop(identity, None)
             elif kind == "move":
                 dx, dy = event.get("dx"), event.get("dy")
                 if type(dx) is not int or type(dy) is not int or abs(dx) > 10000 or abs(dy) > 10000:
                     raise ValueError("Invalid movement")
-                pointer.move(dx, dy)
+                replay.move(dx, dy)
             elif kind == "button":
                 name, down = event.get("button"), event.get("down")
-                if name not in buttons or type(down) is not bool:
+                if not isinstance(name, str) or name not in BUTTON_NAMES or type(down) is not bool:
                     raise ValueError("Invalid button")
                 if down:
-                    ms.press(buttons[name])
                     held_buttons.add(name)
-                else:
-                    ms.release(buttons[name])
+                replay.button(name, down)
+                if not down:
                     held_buttons.discard(name)
             elif kind == "scroll":
                 dx, dy = event.get("dx"), event.get("dy")
                 if type(dx) is not int or type(dy) is not int or abs(dx) > 100 or abs(dy) > 100:
                     raise ValueError("Invalid scroll")
-                ms.scroll(dx, dy)
+                replay.scroll(dx, dy)
             elif kind == "release":
-                pointer.last_move = None
-                for key in held_keys.values():
-                    kb.release(key)
-                for name in list(held_buttons):
-                    ms.release(buttons[name])
-                held_keys.clear()
-                held_buttons.clear()
+                release_inputs(replay, held_keys, held_buttons)
             else:
                 raise ValueError("Unknown message")
-    except (OSError, ValueError, TypeError, KeyError, StopIteration) as exc:
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, StopIteration) as exc:
+        if on_status:
+            on_status(f"Connection ended ({exc}) - waiting for controller")
+    else:
         if authenticated and on_status:
-            on_status(f"Controller disconnected ({exc}); held inputs released — waiting for controller")
+            on_status("Controller disconnected - waiting for controller")
     finally:
-        if previous_dpi_context:
-            USER32.SetThreadDpiAwarenessContext(previous_dpi_context)
-        for key in held_keys.values():
-            kb.release(key)
-        for name in held_buttons:
-            ms.release(buttons[name])
         try:
-            sock.close()
-        except OSError:
-            pass
-        if authenticated and on_status:
-            on_status("Controller disconnected; held inputs released — waiting for controller")
+            if replay is not None:
+                release_inputs(replay, held_keys, held_buttons)
+        except OSError as exc:
+            if on_status:
+                on_status(f"Could not release input: {exc}")
+        finally:
+            try:
+                resources.close()
+            finally:
+                sock.close()
 
 
 class ReceiverPanel(ttk.Frame):
@@ -283,11 +206,13 @@ class ReceiverPanel(ttk.Frame):
         self._pump_id = None
         self._copy_after_ids = {}
 
-        self.ips_var = tk.StringVar(value="Loading…")
+        self.columnconfigure(1, weight=1)
+        self.ips_var = tk.StringVar()
         self.port_var = tk.StringVar(value=str(PORT))
-        self.pin_var = tk.StringVar(value="Loading…")
-        self.secret_var = tk.StringVar(value="Loading…")
-        self.status_var = tk.StringVar(value="Starting receiver…")
+        self.pin_var = tk.StringVar()
+        self.secret_var = tk.StringVar()
+        self.status_var = tk.StringVar(value="Starting receiver...")
+        self.copy_buttons = []
 
         fields = [
             ("Receiver IP address(es)", self.ips_var),
@@ -297,20 +222,24 @@ class ReceiverPanel(ttk.Frame):
         ]
         for row, (label, var) in enumerate(fields):
             ttk.Label(self, text=label).grid(row=row, column=0, sticky="w", pady=4)
-            ttk.Entry(self, textvariable=var, width=67, state="readonly").grid(
+            ttk.Entry(self, textvariable=var, width=29, state="readonly").grid(
                 row=row, column=1, sticky="ew", padx=(10, 6)
             )
-            btn = ttk.Button(self, text="Copy", width=8)
+            btn = ttk.Button(self, text="Copy", width=7, state="disabled")
+            self.copy_buttons.append(btn)
             btn.configure(command=lambda v=var, b=btn: self.copy_value(v, b))
             btn.grid(row=row, column=2, sticky="e", pady=4)
 
-        ttk.Label(self, textvariable=self.status_var, wraplength=610).grid(
+        ttk.Label(self, textvariable=self.status_var, wraplength=self.winfo_fpixels("330p")).grid(
             row=4, column=0, columnspan=3, sticky="w", pady=(15, 4)
         )
         ttk.Label(
             self,
-            text="Keep this window open. Allow Python on private networks if Windows Firewall asks.",
-            wraplength=610,
+            text=(
+                "Keep this window open. Allow Python on private networks if Windows Firewall asks."
+                if sys.platform == "win32" else "Keep this window open while using the receiver."
+            ),
+            wraplength=self.winfo_fpixels("330p"),
         ).grid(row=5, column=0, columnspan=3, sticky="w")
 
         self._pump_id = self.after(100, self.pump_ui)
@@ -319,7 +248,7 @@ class ReceiverPanel(ttk.Frame):
 
     def copy_value(self, var, button):
         value = var.get()
-        if not value or value == "Loading…":
+        if not value:
             return
         self.clipboard_clear()
         self.clipboard_append(value)
@@ -353,14 +282,26 @@ class ReceiverPanel(ttk.Frame):
                     self.port_var.set(port_text)
                     self.pin_var.set(pin)
                     self.secret_var.set(secret)
+                    for button in self.copy_buttons:
+                        button.state(["!disabled"])
         except queue.Empty:
             pass
         self._pump_id = self.after(100, self.pump_ui)
 
     def serve(self):
+        with ExitStack() as resources:
+            try:
+                replay = resources.enter_context(LinuxReplay()) if sys.platform == "linux" else None
+            except OSError as exc:
+                self.post_status(f"Failed to initialize receiver: {exc}")
+                return
+            self.listen(replay)
+
+    def listen(self, replay):
         try:
             cert, key, secret, pin = setup()
-            ips_text = ", ".join(local_ips()) or "Run ipconfig to find IPv4 address"
+            ip_command = "ipconfig" if sys.platform == "win32" else "ip -4 addr"
+            ips_text = ", ".join(local_ips()) or f"Run {ip_command} to find IPv4 address"
             self.ui_events.put(("config", (ips_text, str(PORT), pin, secret)))
             ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             ctx.minimum_version = ssl.TLSVersion.TLSv1_2
@@ -380,7 +321,7 @@ class ReceiverPanel(ttk.Frame):
                     server.close()
                     return
                 self.server_sock = server
-            self.post_status("Listening — waiting for controller")
+            self.post_status("Listening - waiting for controller")
             while not self.stop_event.is_set():
                 try:
                     raw, address = server.accept()
@@ -403,7 +344,7 @@ class ReceiverPanel(ttk.Frame):
                         client.close()
                         break
                     self.client_sock = client
-                serve_client(client, secret, on_status=self.post_status)
+                serve_client(client, secret, on_status=self.post_status, replay=replay)
                 with self.lock:
                     self.client_sock = None
         except OSError as exc:
@@ -449,10 +390,11 @@ class ReceiverPanel(ttk.Frame):
 
 def main():
     root = tk.Tk()
-    root.title("Keyboard & Mouse Switch — Receiver")
-    root.resizable(False, False)
+    root.title("Keyboard & Mouse Switch - Receiver")
+    configure_window(root)
     panel = ReceiverPanel(root)
     panel.grid(sticky="nsew")
+    fit_window(root)
     root.protocol("WM_DELETE_WINDOW", lambda: (panel.stop(), root.destroy()))
     root.mainloop()
 

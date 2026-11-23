@@ -1,11 +1,14 @@
 [project]
 name = "keyboard-mouse-switch"
 version = "0.1.0"
-description = "Share a Windows laptop's keyboard and mouse with another Windows PC."
+description = "Share a keyboard and mouse between Windows and Linux computers."
 requires-python = ">=3.10"
 dependencies = [
     "cryptography>=44,<48",
-    "pynput>=1.7.7,<2",
+    "pynput>=1.7.7,<2; sys_platform == 'win32'",
+    "evdev>=1.9,<2; sys_platform == 'linux' and python_version < '3.11'",
+    "evdev-binary>=2,<3; sys_platform == 'linux' and python_version >= '3.11'",
+    "psutil>=6,<9; sys_platform == 'linux'",
 ]
 
 [tool.uv]

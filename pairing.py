@@ -1,9 +1,11 @@
-"""Store remembered pairing details using Windows user-bound data protection."""
+"""Store remembered pairings in the current user's local state directory."""
 import ctypes
 import ctypes.wintypes as wintypes
 import json
 import os
+import sys
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 
 class DataBlob(ctypes.Structure):
@@ -11,7 +13,12 @@ class DataBlob(ctypes.Structure):
 
 
 def pairing_path():
-    return Path(os.environ["LOCALAPPDATA"]) / "KeyboardMouseSwitch" / "pairing.bin"
+    if sys.platform == "win32":
+        return Path(os.environ["LOCALAPPDATA"]) / "KeyboardMouseSwitch" / "pairing.bin"
+    state_home = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state")
+    if not state_home.is_absolute():
+        state_home = Path.home() / ".local" / "state"
+    return state_home / "keyboard-mouse-switch" / "pairing.json"
 
 
 def _protect(data, decrypt=False):
@@ -39,7 +46,10 @@ def load_pairings():
     path = pairing_path()
     if not path.exists():
         return []
-    data = json.loads(_protect(path.read_bytes(), decrypt=True).decode("utf-8"))
+    stored = path.read_bytes()
+    if sys.platform == "win32":
+        stored = _protect(stored, decrypt=True)
+    data = json.loads(stored.decode("utf-8"))
     # Accept the original single-pairing format too.
     items = data if isinstance(data, list) else [data]
     for item in items:
@@ -57,9 +67,16 @@ def save_pairing(host, port, pin, secret):
     normalize = lambda value: value.replace(":", "").replace(" ", "").upper()
     items = [item for item in items if normalize(item["pin"]) != normalize(pin)]
     items.insert(0, {"host": host, "port": port, "pin": pin, "secret": secret})
-    encrypted = _protect(json.dumps(items).encode("utf-8"))
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_suffix(".tmp")
-    temp.write_bytes(encrypted)
-    temp.replace(path)
+    stored = json.dumps(items).encode("utf-8")
+    if sys.platform == "win32":
+        stored = _protect(stored)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    temp = NamedTemporaryFile(dir=path.parent, delete=False)
+    temp_path = Path(temp.name)
+    try:
+        with temp:
+            temp.write(stored)
+        temp_path.replace(path)
+    finally:
+        temp_path.unlink(missing_ok=True)
     return items
