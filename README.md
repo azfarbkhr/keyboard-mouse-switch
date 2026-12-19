@@ -62,6 +62,36 @@ On a Linux controller, use a relative mouse. Touchpad and touchscreen gestures
 are outside the supported input set. If you reconnect a controller input device,
 return to **Controller** and select **Receiver** again to capture it.
 
+## GNOME desktop shortcuts
+
+The `desktop/` directory contains the trackpad numpad and ChatGPT controls for
+the Ubuntu workstation. Register their shortcuts from the repository root:
+
+```bash
+/usr/bin/python3 desktop/install-shortcuts.py
+```
+
+| Shortcut | Action |
+| --- | --- |
+| Super+Shift+N | Toggle the trackpad numpad. |
+| Super+Shift+H | Toggle the ChatGPT desktop controls for the RONIN earbuds and Mi Mouse3C. |
+
+Each shortcut starts a temporary user service. Press it again to stop the
+service and release its input devices. Both services are off by default. The
+ChatGPT service watches for chat completions while it is on.
+
+For ChatGPT controls, open a chat with its sidebar visible. The service uses
+Ubuntu's system Python with PyGObject and AT-SPI, read access to the two input
+devices, and write access to `/dev/uinput`. Earbud audio uses PipeWire and
+eSpeak NG. The GNOME AppIndicator extension displays the title in the top bar.
+If ChatGPT controls and the switcher's controller both use the Mi Mouse3C,
+release the mouse in one tool before starting the other.
+
+```bash
+/usr/bin/python3 desktop/chatgpt-controls.py --check
+journalctl --user -u keyboard-switcher-chatgpt-controls.service -n 30
+```
+
 ## Choose roles
 
 On each machine, select **Controller** or **Receiver**. The **Switch Role**
