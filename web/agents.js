@@ -5,6 +5,7 @@ let selectedTask = null;
 let closed = false;
 let updating = false;
 let wasHosting = false;
+let displayedAddresses;
 
 async function api(path, data) {
   const response = await fetch("/api/" + path, {
@@ -67,10 +68,49 @@ function updateTable(id, data, populate) {
   table.dataset.rows = fingerprint;
 }
 
+function showLocalAddresses(addresses) {
+  const fingerprint = JSON.stringify(addresses);
+  if (displayedAddresses === fingerprint) return;
+  displayedAddresses = fingerprint;
+
+  const selector = $("address");
+  const previous = selector.value;
+  selector.replaceChildren(...addresses.map((ip) => new Option(ip)));
+  if (addresses.includes(previous)) selector.value = previous;
+  $("host").disabled = !addresses.length;
+
+  const container = $("local-ips");
+  if (!addresses.length) {
+    container.textContent = "No local IPv4 address found.";
+    return;
+  }
+  container.replaceChildren(...addresses.map((ip) => {
+    const item = document.createElement("div");
+    item.className = "local-ip";
+    const address = document.createElement("code");
+    address.textContent = ip;
+    const copy = document.createElement("button");
+    copy.textContent = "Copy";
+    copy.setAttribute("aria-label", "Copy " + ip);
+    copy.onclick = async () => {
+      try {
+        await navigator.clipboard.writeText(ip);
+        copy.textContent = "Copied";
+        setTimeout(() => {copy.textContent = "Copy";}, 1500);
+      } catch {
+        showError("Could not use the clipboard. Select and copy the displayed address.");
+      }
+    };
+    item.append(address, copy);
+    return item;
+  }));
+}
+
 async function refresh() {
   const state = await api("state");
   const status = state.status + (state.endpoint ? " · " + state.endpoint : "");
   if ($("status").textContent !== status) $("status").textContent = status;
+  showLocalAddresses(state.addresses);
   $("setup").hidden = Boolean(state.member);
   $("invitations").hidden = !state.hosted;
   if (state.hosted && !wasHosting) $("allowed-peers").value = state.allowed_peers;
@@ -81,8 +121,6 @@ async function refresh() {
     $("name").value = state.name;
     $("workspace").value = state.workspace;
     $("sample").value = state.sample;
-    $("address").replaceChildren(...state.addresses.map((ip) => new Option(ip)));
-    $("host").disabled = !state.addresses.length;
     loaded = true;
   }
   if (!state.member) return;

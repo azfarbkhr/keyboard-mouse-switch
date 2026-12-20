@@ -158,8 +158,9 @@ BRAVO” on PC B.
 
 ### Host, pair, and check connectivity
 
-1. Run `ipconfig` on both PCs and write down the IPv4 address of each Wi-Fi
-   adapter. Use a trusted network set to **Private** in Windows.
+1. In each dashboard, copy the Wi-Fi IPv4 address from **This PC’s IPv4
+   address**. If several addresses appear, run `ipconfig` to identify the
+   Wi-Fi adapter. Use a trusted network set to **Private** in Windows.
 2. On the chosen host, enter a computer name in the agent dashboard, select
    its Wi-Fi address, enter the other PC's address in **Allowed peer IPv4
    addresses**, and select **Start directory**.

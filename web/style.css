@@ -75,6 +75,12 @@ p {
   margin: 0;
 }
 
+.local-ip {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
 label {
   display: block;
   font-size: .92rem;
