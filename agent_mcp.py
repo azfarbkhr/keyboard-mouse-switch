@@ -1,4 +1,4 @@
-"""Local STDIO tools for delegating the designated sample task."""
+"""Local STDIO tools for delegating prompts to another Codex worker."""
 import argparse
 from pathlib import Path
 
@@ -15,6 +15,7 @@ class Peer(BaseModel):
     name: str
     online: bool
     ready: bool
+    prompt_ready: bool = False
     this_pc: bool
 
 
@@ -27,6 +28,7 @@ class Task(Submission):
     source: str
     target: str
     result: str
+    prompt: str | None = None
 
 
 def create_server(state_dir):
@@ -40,20 +42,20 @@ def create_server(state_dir):
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
     def list_peers() -> list[Peer]:
-        """List registered PCs and their online and sample availability."""
+        """List connected PCs. An online peer with prompt_ready accepts delegated prompts."""
         member = profile()
         return [Peer(**peer, this_pc=peer["id"] == member["id"]) for peer in request(member, "peers")]
 
     @mcp.tool(annotations=ToolAnnotations(
-        readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False,
+        readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=True,
     ))
-    def submit_task(peer_id: str) -> Submission:
-        """Ask another online PC to summarize its locally designated sample. Returns a task ID."""
-        return Submission(**request(profile(), "submit", target=peer_id))
+    def submit_task(peer_id: str, prompt: str) -> Submission:
+        """Send a custom prompt to a peer ID from list_peers. The peer runs it in its configured workspace and returns a task ID."""
+        return Submission(**request(profile(), "submit_prompt", target=peer_id, prompt=prompt))
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
     def get_task(task_id: str) -> Task:
-        """Get an incoming or outgoing task's status and summary by task ID."""
+        """Get an incoming or outgoing task's status, prompt, and eventual response by task ID."""
         return Task(**request(profile(), "status", task_id=task_id))
 
     return mcp

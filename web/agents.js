@@ -3,6 +3,7 @@ const key = document.querySelector('meta[name="local-key"]').content;
 let loaded = false;
 let localAddress = "";
 let selectedTask = null;
+let promptTarget = null;
 let closed = false;
 let mutating = false;
 let page = "devices";
@@ -137,18 +138,22 @@ function renderTasks(local, peers, history) {
   const devices = peers.filter((device) => device.id !== local.member);
   $("connected-empty").hidden = Boolean(devices.length);
   render("connected", devices, (peer) => deviceRow(peer.name,
-    !peer.online ? "Offline" : peer.ready ? "Online · Sample ready" : "Online · Sample needed",
-    peer.online && peer.ready ? [button("Summarize sample", async () => {
-      selectedTask = (await api("submit", {target: peer.id})).id;
-      view("activity");
-    })] : [],
+    !peer.online ? "Offline" : peer.prompt_ready ? "Ready for prompts" : "Online · Prompt tasks unavailable",
+    peer.online && peer.prompt_ready ? [button("Send prompt", () => {
+      promptTarget = peer.id;
+      text($("prompt-title"), "Send a prompt to " + peer.name);
+      $("task-input").value = "";
+      message("prompt-error", "");
+      $("prompt-dialog").showModal();
+    }, true)] : [],
   ));
 
   const names = new Map(peers.map((peer) => [peer.id, peer.id === local.member ? "This PC" : peer.name]));
   $("history-empty").hidden = Boolean(history.length);
   render("history", history.map((task) => ({
     ...task, from: names.get(task.source) || "Former peer", to: names.get(task.target) || "Former peer",
-  })), (task) => deviceRow(task.from + " → " + task.to, task.status + " · " + task.id, [
+  })), (task) => deviceRow(task.preview || "Sample summary",
+    task.from + " → " + task.to + " · " + task.status, [
     button("View", async () => {selectedTask = task.id;}),
   ]));
 }
@@ -161,6 +166,7 @@ async function refresh() {
   if (!loaded) {
     $("workspace").value = local.workspace;
     $("sample").value = local.sample;
+    $("worker-mode").value = local.worker_mode || "read-only";
     loaded = true;
   }
   let peers = [];
@@ -173,12 +179,17 @@ async function refresh() {
     }
   }
   if (closed || ticket !== refreshId) return;
+  if (peers.some((peer) => !("prompt_ready" in peer))) {
+    message("notice", "Update and restart Codex Network on the PC hosting the directory to send prompts.");
+  }
   renderTasks(local, peers, history);
   if (selectedTask && page === "activity" && peers.length) {
     const result = await api("task/" + encodeURIComponent(selectedTask));
     if (ticket !== refreshId) return;
     $("outcome").hidden = false;
     text($("outcome-title"), "Task " + result.id);
+    $("task-prompt").hidden = !result.prompt;
+    text($("task-prompt-text"), result.prompt || "");
     text($("result"), result.result || result.status);
   }
 }
@@ -196,10 +207,29 @@ $("copy-ip").onclick = run(async () => {
   setTimeout(() => text($("copy-ip"), "Copy address"), 1500);
 });
 $("save").onclick = run(async () => {
-  await api("sample", {workspace: $("workspace").value, sample: $("sample").value});
-  text($("save"), "Sample saved");
-  setTimeout(() => text($("save"), "Save sample"), 1800);
+  await api("sample", {workspace: $("workspace").value, sample: $("sample").value, mode: $("worker-mode").value});
+  text($("save"), "Workspace saved");
+  setTimeout(() => text($("save"), "Save workspace"), 1800);
 });
+$("prompt-form").onsubmit = (event) => {
+  event.preventDefault();
+  run(async () => {
+    message("prompt-error", "");
+    $("prompt-send").disabled = true;
+    $("prompt-cancel").disabled = true;
+    try {
+      selectedTask = (await api("submit", {target: promptTarget, prompt: $("task-input").value})).id;
+      $("prompt-dialog").close();
+      view("activity");
+    } catch (error) {
+      message("prompt-error", error.message);
+    } finally {
+      $("prompt-send").disabled = false;
+      $("prompt-cancel").disabled = false;
+    }
+  })();
+};
+$("prompt-cancel").onclick = () => $("prompt-dialog").close();
 $("leave").onclick = run(async () => {
   await api("leave", {});
   selectedTask = null;
@@ -210,7 +240,7 @@ $("exit").onclick = run(async () => {
   await api("shutdown", {});
   closed = true;
   message("notice", "Codex Network stopped. You can close this tab.");
-  for (const control of document.querySelectorAll("button, input")) control.disabled = true;
+  for (const control of document.querySelectorAll("button, input, select, textarea")) control.disabled = true;
 });
 
 async function poll() {

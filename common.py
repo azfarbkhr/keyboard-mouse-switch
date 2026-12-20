@@ -32,7 +32,7 @@ def send_batch(sock, events):
     sock.sendall(lines.encode())
 
 
-def messages(sock):
+def messages(sock, max_line=MAX_LINE):
     buf = b""
     while True:
         part = sock.recv(4096)
@@ -41,10 +41,10 @@ def messages(sock):
         buf += part
         while b"\n" in buf:
             line, buf = buf.split(b"\n", 1)
-            if len(line) > MAX_LINE:
+            if len(line) > max_line:
                 raise ValueError("Message too large")
             yield json.loads(line)
-        if len(buf) > MAX_LINE:
+        if len(buf) > max_line:
             raise ValueError("Message too large")
 
 

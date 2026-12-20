@@ -14,7 +14,7 @@ from fastapi import Body
 
 from agent_directory import PORT, Directory, exchange, new_profile, request
 from agent_lan import DISCOVERY_PORT, PAIR_SECONDS, Discovery, choose_interface
-from agent_worker import Worker, sample_path
+from agent_worker import SANDBOXES, Worker, sample_path, workspace_path
 from local_web import dashboard, serve_dashboard
 from pairing import read_private_json, write_private_json
 
@@ -43,7 +43,7 @@ class AgentNetwork:
     def __init__(self, state_dir, interface, tcp_port, discovery_port, discovery_target, runner):
         self.state_dir = state_dir
         self.settings = load_settings(state_dir)
-        if not self.settings.get("sample") and (APP_FOLDER / "agent-sample.txt").is_file():
+        if not self.settings.get("workspace") and (APP_FOLDER / "agent-sample.txt").is_file():
             self.settings.update(workspace=str(APP_FOLDER), sample="agent-sample.txt")
         self.name = self.settings.get("name", socket.gethostname())
         self.interface = interface
@@ -96,7 +96,8 @@ class AgentNetwork:
             self.worker = None
         if self.group():
             args = (self.profile(), self.settings.get("workspace", ""), self.settings.get("sample", ""))
-            self.worker = Worker(*args, **({"runner": self.runner} if self.runner else {}))
+            self.worker = Worker(*args, mode=self.settings.get("worker_mode", "read-only"),
+                                 **({"runner": self.runner} if self.runner else {}))
 
     def require_discovery(self):
         if self.discovery is None:
@@ -244,6 +245,7 @@ def create_app(state_dir=STATE, runner=None, *, interface=None, lan_address=None
             "name": network.name,
             "workspace": settings.get("workspace", ""),
             "sample": settings.get("sample", ""),
+            "worker_mode": settings.get("worker_mode", "read-only"),
             "address": str(network.interface.ip) if network.interface else "",
             "discovery": network.discovery is not None,
             "notice": network.notice,
@@ -287,10 +289,15 @@ def create_app(state_dir=STATE, runner=None, *, interface=None, lan_address=None
         enable_windows_firewall()
 
     @app.post("/api/sample")
-    def configure_sample(workspace: str = Body(), sample: str = Body()):
-        root, sample_file = sample_path(workspace, sample)
+    def configure_workspace(workspace: str = Body(), sample: str = Body(""), mode: str = Body("read-only")):
+        if mode not in SANDBOXES:
+            raise ValueError("Choose Read only or Workspace write.")
+        root = workspace_path(workspace)
+        if sample:
+            _, sample_file = sample_path(str(root), sample)
+            sample = str(sample_file.relative_to(root))
         with network.lock:
-            network.save(workspace=str(root), sample=str(sample_file.relative_to(root)))
+            network.save(workspace=str(root), sample=sample, worker_mode=mode)
             network.start_worker()
 
     @app.get("/api/peers")
@@ -306,8 +313,10 @@ def create_app(state_dir=STATE, runner=None, *, interface=None, lan_address=None
         return request(network.profile(), "status", task_id=task_id)
 
     @app.post("/api/submit")
-    def submit(target: str = Body(embed=True)):
-        return request(network.profile(), "submit", target=target)
+    def submit(target: str = Body(), prompt: str | None = Body(None)):
+        if prompt is None:
+            return request(network.profile(), "submit", target=target)
+        return request(network.profile(), "submit_prompt", target=target, prompt=prompt)
 
     return app
 

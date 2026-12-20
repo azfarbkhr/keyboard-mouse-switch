@@ -57,17 +57,19 @@
       </div>
     </section>
     <section id="activity" data-page hidden>
-      <header class="network-heading"><div><h1>Activity</h1><p>View task progress and open completed summaries.</p></div></header>
+      <header class="network-heading"><div><h1>Activity</h1><p>Track prompts, progress, and responses.</p></div></header>
       <section class="network-panel">
         <div id="history" class="activity-list"></div>
         <p id="history-empty">Tasks you send or receive will appear here.</p>
         <div id="outcome" class="task-result" hidden>
-          <h2 id="outcome-title">Task result</h2><pre id="result"></pre>
+          <h2 id="outcome-title">Task result</h2>
+          <details id="task-prompt" hidden><summary>Delegated prompt</summary><pre id="task-prompt-text"></pre></details>
+          <pre id="result"></pre>
         </div>
       </section>
     </section>
     <section id="settings" data-page hidden>
-      <header class="network-heading"><div><h1>Settings</h1><p>Manage this PC’s network access and sample.</p></div></header>
+      <header class="network-heading"><div><h1>Settings</h1><p>Manage this PC’s network access and Codex worker.</p></div></header>
       <div class="device-layout">
         <section class="network-panel">
           <h2>Local network</h2>
@@ -81,15 +83,34 @@
           <button id="leave" hidden>Leave network</button>
         </section>
         <section class="network-panel">
-          <h2>Local sample</h2>
+          <h2>Worker workspace</h2>
           <label for="workspace">Workspace folder</label>
           <input id="workspace" placeholder="C:\Projects\keyboard-mouse-switch">
-          <label for="sample">Sample path inside workspace</label>
+          <label for="worker-mode">Delegated task permissions</label>
+          <select id="worker-mode">
+            <option value="read-only">Read only</option>
+            <option value="workspace-write">Workspace write</option>
+          </select>
+          <p>Workspace write lets approved PCs send prompts that can edit files in this worker’s workspace.</p>
+          <label for="sample">Sample path for older clients (optional)</label>
           <input id="sample" placeholder="agent-sample.txt">
-          <div class="row"><button id="save" class="primary">Save sample</button></div>
+          <div class="row"><button id="save" class="primary">Save workspace</button></div>
         </section>
       </div>
     </section>
   </main>
+  <dialog id="prompt-dialog" class="network-dialog" aria-labelledby="prompt-title">
+    <form id="prompt-form">
+      <h2 id="prompt-title">Send a prompt</h2>
+      <label for="task-input">Prompt for Codex</label>
+      <textarea id="task-input" rows="7" maxlength="12000" required autofocus
+        placeholder="What should Codex do on the other PC?"></textarea>
+      <p id="prompt-error" class="error" role="alert" hidden></p>
+      <div class="device-actions">
+        <button id="prompt-cancel" type="button">Cancel</button>
+        <button id="prompt-send" class="primary" type="submit">Send task</button>
+      </div>
+    </form>
+  </dialog>
 </body>
 </html>

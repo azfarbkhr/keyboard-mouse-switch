@@ -173,13 +173,17 @@ To choose a different adapter, restart with
 
 ### Smoke test both directions
 
-1. In PC A’s dashboard, select **Summarize sample** next to PC B and open the
-   result in **Activity**. Repeat from PC B to PC A. Each computer starts
-   with the bundled `agent-sample.txt`. To tell the results apart, choose
-   different files under **Settings → Local sample**. The receiver sends the
-   contents of the chosen UTF-8 file (up to 16 KB) to Codex using a read-only
-   SDK thread.
-2. To delegate from Codex, register the local MCP server once from the project
+1. Under **Settings → Worker workspace**, choose the local folder where each
+   PC should run delegated work. The receiving PC controls permissions.
+   **Read only** is the default. Choose **Workspace write** on that PC when
+   approved peers should be able to delegate file edits. Each prompt starts a
+   fresh SDK thread using the receiving PC's Codex account and configured
+   tools. A task requiring an unavailable tool or an approval can report that
+   limit in its response.
+2. In PC A’s dashboard, select **Send prompt** next to PC B. Ask it to read
+   a known file in its workspace and return a specific detail. Open the result
+   in **Activity**, then repeat from PC B to PC A with a different prompt.
+3. To delegate from Codex, register the local MCP server once from the project
    directory on each PC. Absolute paths let Codex start the server from any
    workspace:
 
@@ -190,9 +194,12 @@ To choose a different adapter, restart with
    codex mcp list
    ```
 
-3. Start a fresh interactive Codex session on PC A. Ask Codex to use
-   `agent_network` to send a sample summary task to PC B and fetch the result
-   by task ID. Approve the MCP call if prompted. Repeat from PC B to PC A.
+4. Start a fresh interactive Codex session on PC A. Ask it to use
+   `agent_network` to find PC B with `list_peers`, call
+   `submit_task(peer_id, prompt)`, and fetch the response with
+   `get_task(task_id)`. Approve the MCP call if prompted. Repeat from PC B
+   to PC A. Restart both dashboards after upgrading so the host and workers
+   all understand custom prompts. Existing pairings and task history carry over.
 
 The host keeps task history in `%LOCALAPPDATA%\CodexAgentNetwork`. To stop the
 local service and retain the connection, use **Stop** in the browser or press
