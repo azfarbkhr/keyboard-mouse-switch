@@ -1,0 +1,183 @@
+:root {
+  color-scheme: light;
+  --ink: #142638;
+  --muted: #475c70;
+  --line: #d2dce6;
+  --background: #eef3f7;
+  --accent: #124a6e;
+  font: 16px/1.5 "Segoe UI",system-ui,sans-serif;
+  color: var(--ink);
+  background: var(--background);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+}
+
+main {
+  width: min(1100px,100%);
+  margin: auto;
+  padding: clamp(20px,5vw,64px);
+}
+
+header {
+  margin-bottom: 24px;
+}
+
+h1 {
+  font-size: clamp(2rem,4vw,3.2rem);
+  letter-spacing: -.04em;
+  line-height: 1.05;
+  margin: 0 0 10px;
+}
+
+h2 {
+  font-size: 1.24rem;
+  margin: 0 0 12px;
+}
+
+p {
+  margin: .55em 0 1em;
+  color: var(--muted);
+}
+
+.panel {
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 22px;
+  margin-bottom: 16px;
+}
+
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit,minmax(min(100%,300px),1fr));
+  gap: 16px;
+}
+
+.grid>.panel {
+  margin: 0 0 16px;
+}
+
+.row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin: .65em 0;
+}
+
+.row>* {
+  margin: 0;
+}
+
+label {
+  display: block;
+  font-size: .92rem;
+  font-weight: 600;
+  margin: 10px 0 4px;
+}
+
+input,select,button,textarea {
+  font: inherit;
+  border-radius: 7px;
+  padding: .55em .75em;
+  border: 1px solid #aab9c7;
+  color: var(--ink);
+  background: white;
+}
+
+input,select,textarea {
+  max-width: 100%;
+}
+
+input:not([type=checkbox]),textarea {
+  width: 100%;
+}
+
+textarea {
+  resize: vertical;
+}
+
+button {
+  cursor: pointer;
+  font-weight: 600;
+}
+
+button.primary {
+  color: white;
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+button:disabled {
+  opacity: .48;
+  cursor: default;
+}
+
+button:hover:not(:disabled) {
+  box-shadow: 0 0 0 2px #adc9df;
+}
+
+:focus-visible {
+  outline: 3px solid #3381aa;
+  outline-offset: 3px;
+}
+
+.status {
+  padding: .6em .85em;
+  background: #e2edf6;
+  color: #12334d;
+  border-radius: 7px;
+  min-height: 2.6em;
+  overflow-wrap: anywhere;
+}
+
+.error {
+  color: #8a2420;
+}
+
+.muted {
+  color: var(--muted);
+}
+
+.table {
+  overflow: auto;
+}
+
+table {
+  border-collapse: collapse;
+  width: 100%;
+  text-align: left;
+}
+
+th,td {
+  padding: 9px;
+  border-bottom: 1px solid var(--line);
+  vertical-align: top;
+}
+
+td {
+  overflow-wrap: anywhere;
+}
+
+pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: inherit;
+}
+
+kbd {
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 1px 4px;
+  background: var(--background);
+}
+
+[hidden] {
+  display: none!important;
+}

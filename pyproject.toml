@@ -5,11 +5,16 @@ description = "Share a keyboard and mouse between Windows and Linux computers."
 requires-python = ">=3.10"
 dependencies = [
     "cryptography>=44,<48",
+    "fastapi>=0.115,<1",
+    "uvicorn>=0.34,<1",
     "pynput>=1.7.7,<2; sys_platform == 'win32'",
     "evdev>=1.9,<2; sys_platform == 'linux' and python_version < '3.11'",
     "evdev-binary>=2,<3; sys_platform == 'linux' and python_version >= '3.11'",
     "psutil>=6,<9; sys_platform == 'linux'",
 ]
+
+[project.optional-dependencies]
+agents = ["mcp>=1.26,<2", "openai-codex>=0.147,<1"]
 
 [tool.uv]
 package = false

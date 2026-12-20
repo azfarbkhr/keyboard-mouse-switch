@@ -42,14 +42,17 @@ def _protect(data, decrypt=False):
         kernel.LocalFree(result.pbData)
 
 
-def load_pairings():
-    path = pairing_path()
+def read_private_json(path, default):
     if not path.exists():
-        return []
-    stored = path.read_bytes()
+        return default
+    data = path.read_bytes()
     if sys.platform == "win32":
-        stored = _protect(stored, decrypt=True)
-    data = json.loads(stored.decode("utf-8"))
+        data = _protect(data, decrypt=True)
+    return json.loads(data.decode("utf-8"))
+
+
+def load_pairings():
+    data = read_private_json(pairing_path(), [])
     # Accept the original single-pairing format too.
     items = data if isinstance(data, list) else [data]
     for item in items:
@@ -61,13 +64,17 @@ def load_pairings():
 
 
 def save_pairing(host, port, pin, secret):
-    path = pairing_path()
     # Do not overwrite a damaged store: the user can remove or recover it explicitly.
     items = load_pairings()
     normalize = lambda value: value.replace(":", "").replace(" ", "").upper()
     items = [item for item in items if normalize(item["pin"]) != normalize(pin)]
     items.insert(0, {"host": host, "port": port, "pin": pin, "secret": secret})
-    stored = json.dumps(items).encode("utf-8")
+    write_private_json(pairing_path(), items)
+    return items
+
+
+def write_private_json(path, data):
+    stored = json.dumps(data).encode("utf-8")
     if sys.platform == "win32":
         stored = _protect(stored)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -79,4 +86,3 @@ def save_pairing(host, port, pin, secret):
         temp_path.replace(path)
     finally:
         temp_path.unlink(missing_ok=True)
-    return items

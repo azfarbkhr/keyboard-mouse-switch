@@ -1,16 +1,13 @@
-"""Controller panel: captures local keyboard/mouse and forwards to a receiver."""
+"""Capture local keyboard and mouse input and forward it to a receiver."""
 import ctypes
 import ctypes.wintypes
 import queue
 import socket
 import sys
 import threading
-import tkinter as tk
-from tkinter import messagebox, ttk
 
-from common import PORT, SHIFT_KEYS, connect, key_identity, send_batch
+from common import SHIFT_KEYS, connect, key_identity, send_batch
 from pairing import load_pairings, save_pairing
-from ui import configure_window, fit_window
 
 if sys.platform == "win32":
     from pynput import keyboard, mouse
@@ -44,12 +41,8 @@ class ScrollAccumulator:
         self.remaining = {"x": 0, "y": 0}
 
 
-class ControllerPanel(ttk.Frame):
-    """Tkinter panel and input-hook lifecycle for the controller role."""
-
-    def __init__(self, parent):
-        super().__init__(parent, padding=16)
-        self.columnconfigure(3, weight=1)
+class Controller:
+    def __init__(self):
         self.lock = threading.RLock()
         self.sock = None
         self.remote = False
@@ -59,65 +52,15 @@ class ControllerPanel(ttk.Frame):
         self.swallow_buttons = set()
         self.remote_buttons = set()
         self.outgoing = queue.Queue(maxsize=8192)
-        self.ui_events = queue.Queue()
         self.scroll_percent = 50
         self.scroll_accumulator = ScrollAccumulator()
-        self.status = tk.StringVar(value="Disconnected - controller has control")
-        self.host = tk.StringVar()
-        self.port = tk.StringVar(value=str(PORT))
-        self.pin = tk.StringVar()
-        self.secret = tk.StringVar()
-        self.saved_pairings = []
-        self._pump_id = None
-        self._autoconnect_id = None
-
+        self.status = "Disconnected - controller has control"
+        self.connecting = False
         try:
             self.saved_pairings = load_pairings()
-            if self.saved_pairings:
-                saved_pairing = self.saved_pairings[0]
-                self.host.set(saved_pairing["host"])
-                self.port.set(str(saved_pairing["port"]))
-                self.pin.set(saved_pairing["pin"])
-                self.secret.set(saved_pairing["secret"])
         except (OSError, ValueError, KeyError) as exc:
-            self.status.set(f"Could not read saved pairing: {exc}. Enter details again.")
-
-        for row, (label, var, show) in enumerate([
-            ("Receiver IP address", self.host, ""),
-            ("Port", self.port, ""),
-            ("Receiver certificate fingerprint", self.pin, ""),
-            ("Pairing secret", self.secret, "*"),
-        ]):
-            ttk.Label(self, text=label).grid(row=row, column=0, sticky="w", pady=4)
-            ttk.Entry(self, textvariable=var, width=29, show=show).grid(
-                row=row, column=1, columnspan=3, sticky="ew", padx=(10, 0)
-            )
-
-        self.connect_button = ttk.Button(self, text="Connect", command=self.connect_clicked)
-        self.connect_button.grid(row=4, column=1, sticky="w", pady=10)
-        ttk.Button(self, text="Disconnect", command=self.disconnect).grid(row=4, column=2, sticky="w", pady=10)
-
-        ttk.Label(self, text="Control:").grid(row=5, column=0, sticky="w")
-        ttk.Button(self, text="Controller", command=self.to_local).grid(row=5, column=1, sticky="w")
-        ttk.Button(self, text="Receiver", command=self.to_remote).grid(row=5, column=2, sticky="w")
-
-        ttk.Label(self, text="Scroll speed:").grid(row=6, column=0, sticky="w", pady=(10, 0))
-        self.scroll_choice = ttk.Combobox(self, values=("25%", "50%", "75%", "100%"), width=8, state="readonly")
-        self.scroll_choice.set("50%")
-        self.scroll_choice.grid(row=6, column=1, sticky="w", pady=(10, 0))
-        self.scroll_choice.bind("<<ComboboxSelected>>", self.set_scroll_speed)
-
-        ttk.Label(self, textvariable=self.status, wraplength=self.winfo_fpixels("330p")).grid(
-            row=7, column=0, columnspan=4, sticky="w", pady=(15, 4)
-        )
-        ttk.Label(self, text="Return to controller: Ctrl + Alt + Space", wraplength=self.winfo_fpixels("330p")).grid(
-            row=8, column=0, columnspan=4, sticky="w"
-        )
-        ttk.Label(self, text="Saved receivers:").grid(row=9, column=0, sticky="w", pady=(10, 0))
-        self.saved_choice = ttk.Combobox(self, width=27, state="readonly")
-        self.saved_choice.grid(row=9, column=1, columnspan=3, sticky="ew", padx=(10, 0), pady=(10, 0))
-        self.saved_choice.bind("<<ComboboxSelected>>", self.select_saved_pairing)
-        self.refresh_saved_choices()
+            self.saved_pairings = []
+            self.status = f"Could not read saved receivers: {exc}"
 
         self.capture = None
         self.linux_buttons = {}
@@ -127,84 +70,27 @@ class ControllerPanel(ttk.Frame):
             self.klistener.start()
             self.mlistener.start()
 
-        self._pump_id = self.after(100, self.pump_ui)
-        if self.saved_pairings:
-            self._autoconnect_id = self.after(200, self.connect_clicked)
-
-    def refresh_saved_choices(self):
-        labels = [f"{p['host']}:{p['port']} - {p['pin'][-12:]}" for p in self.saved_pairings]
-        self.saved_choice["values"] = labels
-        if labels:
-            self.saved_choice.current(0)
-        else:
-            self.saved_choice.set("")
-
-    def select_saved_pairing(self, _event=None):
-        index = self.saved_choice.current()
-        if index < 0 or index >= len(self.saved_pairings):
-            return
-        if self.sock:
-            self.disconnect()
-        pairing = self.saved_pairings[index]
-        self.host.set(pairing["host"])
-        self.port.set(str(pairing["port"]))
-        self.pin.set(pairing["pin"])
-        self.secret.set(pairing["secret"])
-        self.status.set("Saved receiver selected - click Connect")
-
-    def set_scroll_speed(self, _event=None):
+    def set_scroll_speed(self, percent):
         with self.lock:
-            self.scroll_percent = int(self.scroll_choice.get().rstrip("%"))
+            self.scroll_percent = percent
             self.scroll_accumulator.reset()
 
     def post_status(self, value):
-        self.ui_events.put(("status", value))
+        with self.lock:
+            self.status = value
 
-    def pump_ui(self):
-        if self.stopped:
-            return
-        try:
-            while True:
-                kind, value = self.ui_events.get_nowait()
-                if kind == "status":
-                    self.status.set(value)
-                elif kind == "connect_enabled":
-                    self.connect_button.config(state="normal")
-                elif kind == "saved_pairings":
-                    self.saved_pairings = value
-                    self.refresh_saved_choices()
-        except queue.Empty:
-            pass
-        self._pump_id = self.after(100, self.pump_ui)
-
-    def connect_clicked(self):
-        self._autoconnect_id = None
-        if self.stopped or self.sock:
-            return
-        try:
-            port = int(self.port.get())
-            if not self.host.get().strip() or not self.secret.get() or not 1 <= port <= 65535:
-                raise ValueError("Enter the receiver address, port, fingerprint and secret.")
-        except ValueError as exc:
-            messagebox.showerror("Connection", str(exc))
-            return
-        self.connect_button.config(state="disabled")
-        self.status.set("Connecting...")
-        args = (self.host.get().strip(), port, self.pin.get(), self.secret.get())
+    def start_connection(self, host, port, pin, secret):
+        with self.lock:
+            if self.stopped or self.sock or self.connecting:
+                raise ValueError("Disconnect before starting another connection.")
+            self.connecting = True
+            self.status = "Connecting..."
+        args = (host, port, pin, secret)
         threading.Thread(target=self.connect_worker, args=args, daemon=True).start()
 
     def connect_worker(self, host, port, pin, secret):
         try:
             sock, stream = connect(host, port, pin, secret)
-            if self.stopped:
-                sock.close()
-                return
-            save_error = None
-            try:
-                saved_pairings = save_pairing(host, port, pin, secret)
-                self.ui_events.put(("saved_pairings", saved_pairings))
-            except (OSError, ValueError, KeyError) as exc:
-                save_error = str(exc)
             with self.lock:
                 if self.stopped:
                     sock.close()
@@ -212,16 +98,18 @@ class ControllerPanel(ttk.Frame):
                 self.sock = sock
                 self.outgoing = queue.Queue(maxsize=8192)
                 outgoing = self.outgoing
-            self.post_status(
-                "Connected - controller has control"
-                if not save_error
-                else f"Connected, but could not remember pairing: {save_error}"
-            )
+                self.status = "Connected - controller has control"
+                try:
+                    self.saved_pairings = save_pairing(host, port, pin, secret)
+                except (OSError, ValueError, KeyError) as exc:
+                    self.status = f"Connected, but could not remember receiver: {exc}"
             threading.Thread(target=self.sender, args=(sock, outgoing), daemon=True).start()
             threading.Thread(target=self.reader, args=(sock, stream), daemon=True).start()
-        except Exception as exc:
+        except (OSError, ValueError) as exc:
             self.post_status(f"Connection failed: {exc}")
-            self.ui_events.put(("connect_enabled", True))
+        finally:
+            with self.lock:
+                self.connecting = False
 
     def sender(self, sock, outgoing):
         try:
@@ -266,8 +154,7 @@ class ControllerPanel(ttk.Frame):
                 self.outgoing.put_nowait(None)
             except queue.Full:
                 pass
-        self.post_status("Disconnected - controller has control")
-        self.ui_events.put(("connect_enabled", True))
+            self.status = "Disconnected - controller has control"
 
     def disconnect(self):
         with self.lock:
@@ -310,8 +197,7 @@ class ControllerPanel(ttk.Frame):
     def to_remote(self):
         with self.lock:
             if not self.sock:
-                messagebox.showinfo("Not connected", "Connect to the receiver first.")
-                return
+                raise ValueError("Connect to a receiver first.")
             if self.remote:
                 return
             if self.pressed:
@@ -481,29 +367,15 @@ class ControllerPanel(ttk.Frame):
         return True
 
     def stop(self):
-        self.stopped = True
-        if self._pump_id is not None:
-            self.after_cancel(self._pump_id)
-            self._pump_id = None
-        if self._autoconnect_id is not None:
-            self.after_cancel(self._autoconnect_id)
-            self._autoconnect_id = None
+        with self.lock:
+            self.stopped = True
         self.disconnect()
         if sys.platform == "win32":
             self.klistener.stop()
             self.mlistener.stop()
 
 
-def main():
-    root = tk.Tk()
-    root.title("Keyboard & Mouse Switch - Controller")
-    configure_window(root)
-    panel = ControllerPanel(root)
-    panel.grid(sticky="nsew")
-    fit_window(root)
-    root.protocol("WM_DELETE_WINDOW", lambda: (panel.stop(), root.destroy()))
-    root.mainloop()
-
-
 if __name__ == "__main__":
-    main()
+    from main import main
+
+    main("controller")

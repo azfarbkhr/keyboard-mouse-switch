@@ -1,26 +1,16 @@
-"""Receiver panel: accepts TLS connections from a controller and injects input."""
-import datetime
+"""Accept a paired controller and replay its keyboard and mouse input."""
 import hmac
 import ipaddress
-import json
-import queue
-import secrets
 import socket
 import ssl
 import sys
 import threading
-import tkinter as tk
 from contextlib import ExitStack
 from pathlib import Path
-from tkinter import ttk
 
-from cryptography import x509
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import rsa
-from cryptography.x509.oid import NameOID
+from common import NUM_LOCK, PORT, key_identity, messages, send
 
-from common import NUM_LOCK, PORT, fingerprint, key_identity, messages, send
-from ui import configure_window, fit_window
+from identity import setup_identity
 
 if sys.platform == "win32":
     from windows_input import WindowsReplay
@@ -35,37 +25,7 @@ DATA = Path(__file__).resolve().parent / "receiver-data"
 
 
 def setup():
-    DATA.mkdir(mode=0o700, exist_ok=True)
-    if sys.platform == "linux":
-        DATA.chmod(0o700)
-    cert, key, config = DATA / "cert.pem", DATA / "key.pem", DATA / "config.json"
-    if not cert.exists() or not key.exists():
-        private = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Keyboard Mouse Switch")])
-        now = datetime.datetime.now(datetime.timezone.utc)
-        certificate = (
-            x509.CertificateBuilder()
-            .subject_name(name)
-            .issuer_name(name)
-            .public_key(private.public_key())
-            .serial_number(x509.random_serial_number())
-            .not_valid_before(now - datetime.timedelta(minutes=5))
-            .not_valid_after(now + datetime.timedelta(days=3650))
-            .sign(private, hashes.SHA256())
-        )
-        key.write_bytes(
-            private.private_bytes(
-                serialization.Encoding.PEM,
-                serialization.PrivateFormat.PKCS8,
-                serialization.NoEncryption(),
-            )
-        )
-        cert.write_bytes(certificate.public_bytes(serialization.Encoding.PEM))
-    if not config.exists():
-        config.write_text(json.dumps({"secret": secrets.token_urlsafe(24)}), encoding="utf-8")
-    secret = json.loads(config.read_text(encoding="utf-8"))["secret"]
-    certificate = x509.load_pem_x509_certificate(cert.read_bytes())
-    return cert, key, secret, fingerprint(certificate.public_bytes(serialization.Encoding.DER))
+    return setup_identity(DATA, "Keyboard Mouse Switch")
 
 
 def local_ips():
@@ -192,101 +152,19 @@ def serve_client(sock, secret, on_status=None, replay=None):
                 sock.close()
 
 
-class ReceiverPanel(ttk.Frame):
-    """Tkinter panel and TLS server lifecycle for the receiver role."""
-
-    def __init__(self, parent):
-        super().__init__(parent, padding=16)
+class Receiver:
+    def __init__(self):
         self.lock = threading.Lock()
         self.stop_event = threading.Event()
-        self.stopped = False
         self.server_sock = None
         self.client_sock = None
-        self.ui_events = queue.Queue()
-        self._pump_id = None
-        self._copy_after_ids = {}
-
-        self.columnconfigure(1, weight=1)
-        self.ips_var = tk.StringVar()
-        self.port_var = tk.StringVar(value=str(PORT))
-        self.pin_var = tk.StringVar()
-        self.secret_var = tk.StringVar()
-        self.status_var = tk.StringVar(value="Starting receiver...")
-        self.copy_buttons = []
-
-        fields = [
-            ("Receiver IP address(es)", self.ips_var),
-            ("Port", self.port_var),
-            ("Certificate fingerprint", self.pin_var),
-            ("Pairing secret", self.secret_var),
-        ]
-        for row, (label, var) in enumerate(fields):
-            ttk.Label(self, text=label).grid(row=row, column=0, sticky="w", pady=4)
-            ttk.Entry(self, textvariable=var, width=29, state="readonly").grid(
-                row=row, column=1, sticky="ew", padx=(10, 6)
-            )
-            btn = ttk.Button(self, text="Copy", width=7, state="disabled")
-            self.copy_buttons.append(btn)
-            btn.configure(command=lambda v=var, b=btn: self.copy_value(v, b))
-            btn.grid(row=row, column=2, sticky="e", pady=4)
-
-        ttk.Label(self, textvariable=self.status_var, wraplength=self.winfo_fpixels("330p")).grid(
-            row=4, column=0, columnspan=3, sticky="w", pady=(15, 4)
-        )
-        ttk.Label(
-            self,
-            text=(
-                "Keep this window open. Allow Python on private networks if Windows Firewall asks."
-                if sys.platform == "win32" else "Keep this window open while using the receiver."
-            ),
-            wraplength=self.winfo_fpixels("330p"),
-        ).grid(row=5, column=0, columnspan=3, sticky="w")
-
-        self._pump_id = self.after(100, self.pump_ui)
+        self.status = "Starting receiver..."
+        self.pairing = None
         self.thread = threading.Thread(target=self.serve, daemon=True)
         self.thread.start()
 
-    def copy_value(self, var, button):
-        value = var.get()
-        if not value:
-            return
-        self.clipboard_clear()
-        self.clipboard_append(value)
-        button.configure(text="Copied")
-        prior = self._copy_after_ids.pop(button, None)
-        if prior is not None:
-            self.after_cancel(prior)
-
-        def reset():
-            self._copy_after_ids.pop(button, None)
-            if not self.stopped and button.winfo_exists():
-                button.configure(text="Copy")
-
-        self._copy_after_ids[button] = self.after(1500, reset)
-
     def post_status(self, value):
-        if not self.stop_event.is_set():
-            self.ui_events.put(("status", value))
-
-    def pump_ui(self):
-        if self.stopped:
-            return
-        try:
-            while True:
-                kind, value = self.ui_events.get_nowait()
-                if kind == "status":
-                    self.status_var.set(value)
-                elif kind == "config":
-                    ips_text, port_text, pin, secret = value
-                    self.ips_var.set(ips_text)
-                    self.port_var.set(port_text)
-                    self.pin_var.set(pin)
-                    self.secret_var.set(secret)
-                    for button in self.copy_buttons:
-                        button.state(["!disabled"])
-        except queue.Empty:
-            pass
-        self._pump_id = self.after(100, self.pump_ui)
+        self.status = value
 
     def serve(self):
         with ExitStack() as resources:
@@ -300,9 +178,6 @@ class ReceiverPanel(ttk.Frame):
     def listen(self, replay):
         try:
             cert, key, secret, pin = setup()
-            ip_command = "ipconfig" if sys.platform == "win32" else "ip -4 addr"
-            ips_text = ", ".join(local_ips()) or f"Run {ip_command} to find IPv4 address"
-            self.ui_events.put(("config", (ips_text, str(PORT), pin, secret)))
             ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             ctx.minimum_version = ssl.TLSVersion.TLSv1_2
             ctx.load_cert_chain(cert, key)
@@ -321,6 +196,7 @@ class ReceiverPanel(ttk.Frame):
                     server.close()
                     return
                 self.server_sock = server
+                self.pairing = {"pin": pin, "secret": secret}
             self.post_status("Listening - waiting for controller")
             while not self.stop_event.is_set():
                 try:
@@ -329,44 +205,38 @@ class ReceiverPanel(ttk.Frame):
                     continue
                 except OSError:
                     break
+                client = raw
                 try:
-                    raw.settimeout(10)
-                    client = ctx.wrap_socket(raw, server_side=True)
-                except (OSError, ssl.SSLError) as exc:
-                    self.post_status(f"Connection from {address[0]} failed: {exc}")
-                    try:
-                        raw.close()
-                    except OSError:
-                        pass
-                    continue
-                with self.lock:
-                    if self.stop_event.is_set():
-                        client.close()
-                        break
-                    self.client_sock = client
-                serve_client(client, secret, on_status=self.post_status, replay=replay)
-                with self.lock:
-                    self.client_sock = None
+                    client = ctx.wrap_socket(raw, server_side=True, do_handshake_on_connect=False)
+                    with self.lock:
+                        if self.stop_event.is_set():
+                            break
+                        self.client_sock = client
+                    client.settimeout(5)
+                    client.do_handshake()
+                    if not self.stop_event.is_set():
+                        serve_client(client, secret, on_status=self.post_status, replay=replay)
+                except OSError as exc:
+                    if not self.stop_event.is_set():
+                        self.post_status(f"Connection from {address[0]} failed: {exc}")
+                finally:
+                    client.close()
+                    with self.lock:
+                        self.client_sock = None
         except OSError as exc:
             if not self.stop_event.is_set():
                 self.post_status(f"Failed to listen on port {PORT}: {exc}")
         finally:
             with self.lock:
                 self.server_sock = None
+                self.pairing = None
             try:
                 server.close()
             except OSError:
                 pass
 
     def stop(self):
-        self.stopped = True
         self.stop_event.set()
-        if self._pump_id is not None:
-            self.after_cancel(self._pump_id)
-            self._pump_id = None
-        for after_id in list(self._copy_after_ids.values()):
-            self.after_cancel(after_id)
-        self._copy_after_ids.clear()
         with self.lock:
             client = self.client_sock
             server = self.server_sock
@@ -388,16 +258,7 @@ class ReceiverPanel(ttk.Frame):
             self.thread.join(timeout=1.5)
 
 
-def main():
-    root = tk.Tk()
-    root.title("Keyboard & Mouse Switch - Receiver")
-    configure_window(root)
-    panel = ReceiverPanel(root)
-    panel.grid(sticky="nsew")
-    fit_window(root)
-    root.protocol("WM_DELETE_WINDOW", lambda: (panel.stop(), root.destroy()))
-    root.mainloop()
-
-
 if __name__ == "__main__":
-    main()
+    from main import main
+
+    main("receiver")

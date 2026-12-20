@@ -1,100 +1,98 @@
-"""Unified entry point: uv run python main.py"""
-import tkinter as tk
-from tkinter import ttk
+"""Open the keyboard and mouse switch dashboard."""
+import argparse
+import threading
 
-from controller import ControllerPanel
-from receiver import ReceiverPanel
-from ui import configure_window, fit_window
+from fastapi import Body
 
-
-class SwitchApp:
-    """Single window that lets the user choose Controller or Receiver mode."""
-
-    def __init__(self, root):
-        self.root = root
-        self.root.title("Keyboard & Mouse Switch")
-        configure_window(self.root)
-        self.active_panel = None
-        self.container = ttk.Frame(root)
-        self.container.grid(sticky="nsew")
-        self.container.columnconfigure(0, weight=1)
-        self.root.protocol("WM_DELETE_WINDOW", self.close)
-        self.show_chooser()
-
-    def clear_container(self):
-        self.stop_active()
-        for child in self.container.winfo_children():
-            child.destroy()
-
-    def stop_active(self):
-        if self.active_panel is not None:
-            self.active_panel.stop()
-            self.active_panel = None
-
-    def show_chooser(self):
-        self.clear_container()
-        self.root.title("Keyboard & Mouse Switch")
-        frame = ttk.Frame(self.container, padding=24)
-        frame.grid(sticky="nsew")
-
-        ttk.Label(
-            frame,
-            text="Select how this machine should act:",
-            font="TkHeadingFont",
-        ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 14))
-
-        role_cards = [
-            (
-                "Controller",
-                "Share this machine's keyboard and mouse\nwith a receiver.",
-                lambda: self.select_role("controller"),
-            ),
-            (
-                "Receiver",
-                "Accept keyboard and mouse input from\na controller.",
-                lambda: self.select_role("receiver"),
-            ),
-        ]
-        for col, (label, desc, command) in enumerate(role_cards):
-            frame.columnconfigure(col, weight=1, uniform="roles")
-            card = ttk.LabelFrame(frame, text=label, padding=14)
-            card.grid(row=1, column=col, sticky="nsew", padx=(0, 12) if col == 0 else 0)
-            card.columnconfigure(0, weight=1)
-            ttk.Label(card, text=desc, justify="left").grid(row=0, column=0, sticky="w", pady=(0, 12))
-            ttk.Button(card, text=f"Start as {label}", command=command).grid(row=1, column=0, sticky="ew", pady=(0, 2))
-        fit_window(self.root)
-
-    def select_role(self, role):
-        self.clear_container()
-        title_role = "Controller" if role == "controller" else "Receiver"
-        self.root.title(f"Keyboard & Mouse Switch — {title_role}")
-
-        header = ttk.Frame(self.container, padding=(16, 12, 16, 8))
-        header.grid(row=0, column=0, sticky="ew")
-        header.columnconfigure(0, weight=1)
-        ttk.Label(
-            header,
-            text=title_role,
-            font="TkHeadingFont",
-        ).grid(row=0, column=0, sticky="w")
-        ttk.Button(header, text="Switch Role", command=self.show_chooser).grid(row=0, column=1, sticky="e")
-
-        ttk.Separator(self.container, orient="horizontal").grid(row=1, column=0, sticky="ew")
-
-        panel_cls = ControllerPanel if role == "controller" else ReceiverPanel
-        self.active_panel = panel_cls(self.container)
-        self.active_panel.grid(row=2, column=0, sticky="nsew")
-        fit_window(self.root)
-
-    def close(self):
-        self.stop_active()
-        self.root.destroy()
+from common import PORT
+from controller import Controller
+from invite import make_invite, read_invite
+from local_web import dashboard, serve_dashboard
+from receiver import Receiver, local_ips
 
 
-def main():
-    root = tk.Tk()
-    SwitchApp(root)
-    root.mainloop()
+def create_app(initial_role=None):
+    app = dashboard("switch", lambda: set_role("none"))
+    lock = threading.Lock()
+    active = None
+
+    @app.get("/api/state")
+    def state():
+        with lock:
+            result = {"role": None, "status": "Choose a role"}
+            if isinstance(active, Controller):
+                with active.lock:
+                    result.update(
+                        role="controller", status=active.status, remote=active.remote,
+                        connected=active.sock is not None, connecting=active.connecting,
+                        saved=[f"{row['host']}:{row['port']}" for row in active.saved_pairings],
+                        scroll=active.scroll_percent,
+                    )
+            elif active is not None:
+                result.update(role="receiver", status=active.status, addresses=local_ips(),
+                              ready=active.pairing is not None)
+            return result
+
+    @app.post("/api/role")
+    def set_role(role: str):
+        nonlocal active
+        if role not in {"controller", "receiver", "none"}:
+            raise ValueError("Unknown role.")
+        with lock:
+            if active is not None:
+                active.stop()
+                active = None
+            if role == "receiver":
+                active = Receiver()
+            elif role == "controller":
+                active = Controller()
+                if active.saved_pairings:
+                    row = active.saved_pairings[0]
+                    active.start_connection(row["host"], row["port"], row["pin"], row["secret"])
+
+    @app.post("/api/invite")
+    def invite(host: str):
+        with lock:
+            if not isinstance(active, Receiver) or not active.pairing or host not in local_ips():
+                raise ValueError("Select a receiver network address.")
+            return {"code": make_invite("switch", host, PORT, **active.pairing)}
+
+    @app.post("/api/control")
+    def control(action: str = Body(), value: str = Body("")):
+        with lock:
+            if not isinstance(active, Controller):
+                raise ValueError("Start Controller first.")
+            if action == "pair":
+                active.start_connection(*read_invite(value, "switch"))
+            elif action == "saved":
+                with active.lock:
+                    index = int(value)
+                    if not 0 <= index < len(active.saved_pairings):
+                        raise ValueError("Select a saved receiver.")
+                    row = active.saved_pairings[index]
+                    active.start_connection(row["host"], row["port"], row["pin"], row["secret"])
+            elif action == "scroll" and value in {"25", "50", "75", "100"}:
+                active.set_scroll_speed(int(value))
+            elif action == "remote":
+                active.to_remote()
+            elif action == "local":
+                active.to_local()
+            elif action == "disconnect":
+                active.disconnect()
+            else:
+                raise ValueError("Unknown control action.")
+
+    if initial_role:
+        set_role(initial_role)
+    return app
+
+
+def main(initial_role=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--port", type=int, default=0, help="Local dashboard port")
+    parser.add_argument("--no-browser", action="store_true")
+    args = parser.parse_args()
+    serve_dashboard(create_app(initial_role), args.port, not args.no_browser)
 
 
 if __name__ == "__main__":

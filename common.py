@@ -28,7 +28,7 @@ def send(sock, data):
 
 
 def send_batch(sock, events):
-    lines = "".join(json.dumps(event, separators=(",", ":")) + "\n" for event in events)
+    lines = "".join(json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n" for event in events)
     sock.sendall(lines.encode())
 
 
@@ -48,11 +48,12 @@ def messages(sock):
             raise ValueError("Message too large")
 
 
-def connect(host, port, pin, secret):
+def pinned_socket(host, port, pin):
     pin = normalize_fingerprint(pin)
     if len(pin) != 64 or any(c not in "0123456789ABCDEF" for c in pin):
         raise ValueError("Certificate fingerprint must contain 64 hex characters")
     raw = socket.create_connection((host, port), timeout=5)
+    sock = raw
     try:
         raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -61,13 +62,22 @@ def connect(host, port, pin, secret):
         sock = ctx.wrap_socket(raw, server_hostname=host)
         if fingerprint(sock.getpeercert(binary_form=True)) != pin:
             raise ValueError("Certificate fingerprint does not match the receiver")
+        return sock
+    except BaseException:
+        sock.close()
+        raise
+
+
+def connect(host, port, pin, secret):
+    sock = pinned_socket(host, port, pin)
+    try:
         send(sock, {"type": "auth", "secret": secret})
         stream = messages(sock)
-        reply = next(stream)
-        if reply.get("type") != "ok":
+        reply = next(stream, {})
+        if not isinstance(reply, dict) or reply.get("type") != "ok":
             raise ValueError("Pairing secret rejected")
         sock.settimeout(None)
         return sock, stream
     except BaseException:
-        raw.close()
+        sock.close()
         raise

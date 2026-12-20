@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="local-key" content="@LOCAL_KEY@">
+  <title>Keyboard &amp; Mouse Switch</title>
+  <link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script>
+</head>
+<body><main>
+  <header><h1>Keyboard &amp; Mouse Switch</h1><p>Share this computer’s input or receive input from a paired computer.</p></header>
+  <p id="status" class="status" role="status">Connecting to the local dashboard…</p>
+  <p id="error" class="error" role="alert" hidden></p>
+  <section class="panel" id="roles">
+    <h2>Choose a role</h2>
+    <div class="row">
+      <button data-role="controller" class="primary">Start Controller</button>
+      <button data-role="receiver">Start Receiver</button>
+    </div>
+  </section>
+  <section class="panel" id="receiver" hidden>
+    <h2>Receiver</h2>
+    <p>Copy the pairing code to the computer that will share its keyboard and mouse.</p>
+    <label for="address">Network address</label><select id="address"></select>
+    <div class="row"><button id="copy" class="primary">Copy pairing code</button></div>
+    <label id="code-label" for="code" hidden>Pairing code</label>
+    <input id="code" readonly hidden>
+  </section>
+  <div id="controller" hidden>
+    <div class="grid">
+      <section class="panel">
+        <h2>Connect to a receiver</h2>
+        <label for="saved">Saved receivers</label><select id="saved"></select>
+        <div class="row"><button id="connect-saved">Connect</button></div>
+        <label for="pairing">Pairing code</label>
+        <input id="pairing" type="password" autocomplete="off" spellcheck="false">
+        <div class="row"><button id="pair" class="primary">Pair and connect</button></div>
+      </section>
+      <section class="panel">
+        <h2>Keyboard and mouse</h2>
+        <div class="row"><button id="remote" class="primary">Switch to receiver</button>
+          <button id="local">Return to this computer</button></div>
+        <p>Return with <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>Space</kbd>.</p>
+        <label for="scroll">Scroll speed</label>
+        <select id="scroll"><option>25%</option><option selected>50%</option><option>75%</option><option>100%</option></select>
+        <div class="row"><button id="disconnect">Disconnect</button></div>
+      </section>
+    </div>
+  </div>
+  <div class="row">
+    <button id="switch-role" data-role="none" hidden>Switch role</button>
+    <button id="exit">Exit switch</button>
+  </div>
+</main></body></html>

@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="local-key" content="@LOCAL_KEY@">
+  <title>Codex Network</title>
+  <link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script>
+</head>
+<body><main>
+  <header><h1>Codex Network</h1><p>Register this PC, find other Codex workers, and exchange tasks.</p></header>
+  <p id="status" class="status" role="status">Connecting to the local dashboard…</p>
+  <p id="error" class="error" role="alert" hidden></p>
+  <section class="panel" id="setup" hidden>
+    <h2>Connect this computer</h2>
+    <label for="name">Computer name</label><input id="name" maxlength="48">
+    <div class="grid">
+      <div>
+        <h3>Host the directory</h3>
+        <label for="address">Wi-Fi address</label><select id="address"></select>
+        <label for="peers">Allowed peer IPv4 addresses</label><input id="peers" placeholder="192.168.1.42">
+        <div class="row"><button id="host" class="primary">Start directory</button></div>
+      </div>
+      <div>
+        <h3>Join a directory</h3>
+        <label for="join-code">Pairing code</label>
+        <input id="join-code" type="password" autocomplete="off" spellcheck="false">
+        <div class="row"><button id="join" class="primary">Join directory</button></div>
+      </div>
+    </div>
+  </section>
+  <div class="grid">
+    <section class="panel">
+      <h2>Local sample</h2>
+      <label for="workspace">Workspace folder</label><input id="workspace" placeholder="C:\Projects\keyboard-mouse-switch">
+      <label for="sample">Sample path inside workspace</label><input id="sample" placeholder="agent-sample.txt">
+      <div class="row"><button id="save">Save sample</button></div>
+    </section>
+    <section class="panel" id="invitations" hidden>
+      <h2>Pair another computer</h2>
+      <label for="allowed-peers">Allowed peer IPv4 addresses</label><input id="allowed-peers">
+      <div class="row"><button id="save-peers">Save allowed addresses</button></div>
+      <p>Copy a code to the other computer and paste it into its dashboard. Each code works once and expires in 10 minutes.</p>
+      <div class="row"><button id="copy" class="primary">Copy new pairing code</button></div>
+      <label for="invite" id="invite-label" hidden>Pairing code</label><input id="invite" readonly hidden>
+    </section>
+  </div>
+  <div id="directory" hidden>
+    <section class="panel">
+      <h2>Computers</h2>
+      <div class="table"><table><thead><tr><th>Name</th><th>Connection</th><th>Worker</th><th>Task</th></tr></thead>
+      <tbody id="computers"></tbody></table></div>
+    </section>
+    <section class="panel">
+      <h2>Task history</h2>
+      <div class="table"><table><thead><tr><th>Task ID</th><th>From</th><th>To</th><th>Status</th><th>Outcome</th></tr></thead>
+      <tbody id="history"></tbody></table></div>
+      <div id="outcome" hidden><h3 id="outcome-title"></h3><pre id="result"></pre></div>
+    </section>
+  </div>
+  <div class="row">
+    <button id="leave" hidden>Forget directory on this PC</button>
+    <button id="exit">Stop agent utility</button>
+  </div>
+</main></body></html>

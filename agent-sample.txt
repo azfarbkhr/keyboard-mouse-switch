@@ -1,0 +1,4 @@
+The Wi-Fi delegation pilot starts with two Windows computers. Each can submit a
+task to the other. The receiving computer uses its own Codex worker to summarize
+a designated sample, and the sender retrieves the summary with a task ID. The
+acceptance test runs in both directions.
