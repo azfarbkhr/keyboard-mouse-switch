@@ -1,68 +1,95 @@
 <!doctype html>
 <html lang="en">
 <head>
-  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="local-key" content="@LOCAL_KEY@">
   <title>Codex Network</title>
-  <link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
 </head>
-<body><main>
-  <header><h1>Codex Network</h1><p>Register this PC, find other Codex workers, and exchange tasks.</p></header>
-  <p id="status" class="status" role="status">Connecting to the local dashboard…</p>
-  <p id="error" class="error" role="alert" hidden></p>
-  <section class="panel" aria-labelledby="local-ip-title">
-    <h2 id="local-ip-title">This PC’s IPv4 address</h2>
-    <div id="local-ips" class="row">Looking up local addresses…</div>
-  </section>
-  <section class="panel" id="setup" hidden>
-    <h2>Connect this computer</h2>
-    <label for="name">Computer name</label><input id="name" maxlength="48">
-    <div class="grid">
-      <div>
-        <h3>Host the directory</h3>
-        <label for="address">Wi-Fi address</label><select id="address"></select>
-        <label for="peers">Allowed peer IPv4 addresses</label><input id="peers" placeholder="192.168.1.42">
-        <div class="row"><button id="host" class="primary">Start directory</button></div>
-      </div>
-      <div>
-        <h3>Join a directory</h3>
-        <label for="join-code">Pairing code</label>
-        <input id="join-code" type="password" autocomplete="off" spellcheck="false">
-        <div class="row"><button id="join" class="primary">Join directory</button></div>
-      </div>
+<body class="network-app">
+  <aside class="network-nav">
+    <div class="network-brand"><span class="network-mark" aria-hidden="true"></span>Codex Network</div>
+    <nav aria-label="Workspace">
+      <button data-view="devices" aria-current="page">Devices</button>
+      <button data-view="activity">Activity</button>
+      <button data-view="settings">Settings</button>
+    </nav>
+    <div class="local-device">
+      <span id="connection-light" class="connection-light" aria-hidden="true"></span>
+      <div><strong id="local-name">This PC</strong><small id="local-address"></small></div>
+      <button id="exit" title="Stop Codex Network">Stop</button>
     </div>
-  </section>
-  <div class="grid">
-    <section class="panel">
-      <h2>Local sample</h2>
-      <label for="workspace">Workspace folder</label><input id="workspace" placeholder="C:\Projects\keyboard-mouse-switch">
-      <label for="sample">Sample path inside workspace</label><input id="sample" placeholder="agent-sample.txt">
-      <div class="row"><button id="save">Save sample</button></div>
+  </aside>
+  <main class="network-main">
+    <div id="error" class="network-message error" role="alert" hidden></div>
+    <div id="notice" class="network-message" role="status" hidden></div>
+    <section id="devices" data-page>
+      <header class="network-heading">
+        <div><h1>Devices</h1><p>Connect with another PC on your local network.</p></div>
+        <div id="discovery-state" class="network-status">Starting discovery</div>
+      </header>
+      <section id="request-panel" class="network-panel" hidden aria-labelledby="requests-title">
+        <h2 id="requests-title">Connection requests</h2>
+        <div id="requests"></div>
+        <div id="outgoing" hidden></div>
+      </section>
+      <div class="device-layout">
+        <section class="network-panel" aria-labelledby="nearby-title">
+          <h2 id="nearby-title">Nearby devices</h2>
+          <div id="nearby"></div>
+          <div id="discovery-empty" class="empty-device">
+            <div class="device-symbol" aria-hidden="true"></div>
+            <strong id="discovery-title">Looking for nearby PCs</strong>
+            <p id="discovery-help">Open Codex Network on the other computer. Wi-Fi and Ethernet both work on the same local network.</p>
+            <button id="lan-shortcut" hidden>Enable LAN access</button>
+          </div>
+        </section>
+        <section id="connected-panel" class="network-panel" aria-labelledby="connected-title">
+          <h2 id="connected-title">Connected devices</h2>
+          <div id="connected"></div>
+          <div id="connected-empty" class="empty-device">
+            <strong>No connected PCs yet</strong>
+            <p>Choose Connect beside a nearby PC, then accept the request there.</p>
+          </div>
+        </section>
+      </div>
     </section>
-    <section class="panel" id="invitations" hidden>
-      <h2>Pair another computer</h2>
-      <label for="allowed-peers">Allowed peer IPv4 addresses</label><input id="allowed-peers">
-      <div class="row"><button id="save-peers">Save allowed addresses</button></div>
-      <p>Copy a code to the other computer and paste it into its dashboard. Each code works once and expires in 10 minutes.</p>
-      <div class="row"><button id="copy" class="primary">Copy new pairing code</button></div>
-      <label for="invite" id="invite-label" hidden>Pairing code</label><input id="invite" readonly hidden>
+    <section id="activity" data-page hidden>
+      <header class="network-heading"><div><h1>Activity</h1><p>View task progress and open completed summaries.</p></div></header>
+      <section class="network-panel">
+        <div id="history" class="activity-list"></div>
+        <p id="history-empty">Tasks you send or receive will appear here.</p>
+        <div id="outcome" class="task-result" hidden>
+          <h2 id="outcome-title">Task result</h2><pre id="result"></pre>
+        </div>
+      </section>
     </section>
-  </div>
-  <div id="directory" hidden>
-    <section class="panel">
-      <h2>Computers</h2>
-      <div class="table"><table><thead><tr><th>Name</th><th>Connection</th><th>Worker</th><th>Task</th></tr></thead>
-      <tbody id="computers"></tbody></table></div>
+    <section id="settings" data-page hidden>
+      <header class="network-heading"><div><h1>Settings</h1><p>Manage this PC’s network access and sample.</p></div></header>
+      <div class="device-layout">
+        <section class="network-panel">
+          <h2>Local network</h2>
+          <p>This PC’s IPv4 address</p>
+          <div class="row"><code id="local-ip">Unavailable</code><button id="copy-ip" disabled>Copy address</button></div>
+          <p id="worker-state"></p>
+          <div id="firewall-controls" hidden>
+            <button id="firewall">Enable LAN access</button>
+            <p>On Windows, approve the system prompt once per PC and use a Private network profile for your trusted Wi-Fi or Ethernet.</p>
+          </div>
+          <button id="leave" hidden>Leave network</button>
+        </section>
+        <section class="network-panel">
+          <h2>Local sample</h2>
+          <label for="workspace">Workspace folder</label>
+          <input id="workspace" placeholder="C:\Projects\keyboard-mouse-switch">
+          <label for="sample">Sample path inside workspace</label>
+          <input id="sample" placeholder="agent-sample.txt">
+          <div class="row"><button id="save" class="primary">Save sample</button></div>
+        </section>
+      </div>
     </section>
-    <section class="panel">
-      <h2>Task history</h2>
-      <div class="table"><table><thead><tr><th>Task ID</th><th>From</th><th>To</th><th>Status</th><th>Outcome</th></tr></thead>
-      <tbody id="history"></tbody></table></div>
-      <div id="outcome" hidden><h3 id="outcome-title"></h3><pre id="result"></pre></div>
-    </section>
-  </div>
-  <div class="row">
-    <button id="leave" hidden>Forget directory on this PC</button>
-    <button id="exit">Stop agent utility</button>
-  </div>
-</main></body></html>
+  </main>
+</body>
+</html>

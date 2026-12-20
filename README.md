@@ -132,16 +132,15 @@ immediately on the controller.
 
 ## Codex Network on two Windows PCs
 
-Both PCs run the same FastAPI dashboard and Codex worker. Either can host the
-shared directory. The host must stay online for PCs to discover each other
-and exchange tasks. The first release supports **Summarize sample** for a
-UTF-8 file of up to 16 KB chosen on the receiving PC. The worker uses the
-Python Codex SDK with a read-only thread and sends the chosen file's contents
-to Codex for summarization.
+Open the same dashboard on both PCs. It discovers other instances of Codex
+Network on the local IPv4 subnet, including PCs plugged into the router with
+Ethernet. The PC that starts a new connection hosts the task directory
+automatically. Once connected, either PC can send tasks. The host needs to
+stay online for the group to exchange them.
 
-### Set up both PCs
+### Start and connect
 
-From PowerShell in the project folder on **each** PC, run:
+On each PC, in PowerShell from the project directory:
 
 ```powershell
 uv sync --locked --extra agents
@@ -149,64 +148,40 @@ codex login status
 uv run --locked --extra agents python agents.py
 ```
 
-If signed out, run `codex login` as the same Windows user and then start the
-dashboard. In **Local sample**, paste the absolute path to the project folder
-as **Workspace folder**, enter `agent-sample.txt` as **Sample path inside
-workspace**, and click **Save sample**. Make the local files distinguishable
-for the smoke test, for example by adding “Marker ALPHA” on PC A and “Marker
-BRAVO” on PC B.
+If signed out, run `codex login` as the same Windows user. The first time on
+each PC, use **Enable LAN access** in the dashboard and approve the Windows
+administrator prompt if prompted. The helper allows inbound UDP 45843 and TCP
+45840 from the local IPv4 subnet on Windows **Private** network profiles.
+Set your trusted home Wi-Fi or Ethernet connection to **Private** in Windows
+Network Settings if the PCs can’t see each other. Guest Wi-Fi may isolate
+devices even when the network names match.
 
-### Host, pair, and check connectivity
+In **Devices**, select **Connect** beside the other computer. On the other
+computer, select **Accept** under **Connection requests**. Only one person
+needs to send the request. Each PC remembers the connection. A new PC can ask
+to join an existing group by selecting a connected computer.
 
-1. In each dashboard, copy the Wi-Fi IPv4 address from **This PC’s IPv4
-   address**. If several addresses appear, run `ipconfig` to identify the
-   Wi-Fi adapter. Use a trusted network set to **Private** in Windows.
-2. On the chosen host, enter a computer name in the agent dashboard, select
-   its Wi-Fi address, enter the other PC's address in **Allowed peer IPv4
-   addresses**, and select **Start directory**.
-3. In an elevated PowerShell window on the host, replace the example IPs
-   with your actual addresses and run:
+Only computers running Codex Network announce themselves. The app restricts
+connection requests to its local subnet, and a new PC needs acceptance before
+it can send tasks. Approve only a computer you recognize. There is no
+automatic approval for unknown computers.
 
-   ```powershell
-   $directoryHostIp = '192.168.1.20'
-   $directoryPeerIp = '192.168.1.21'
-   New-NetFirewallRule -DisplayName 'Codex Network - Wi-Fi peer' `
-     -Direction Inbound -Action Allow -Protocol TCP -LocalPort 45840 `
-     -LocalAddress $directoryHostIp -RemoteAddress $directoryPeerIp -Profile Private
-   ```
+The browser dashboard and MCP server stay local to each PC. On a PC with
+several network adapters, **Settings** shows which address the app is using.
+To choose a different adapter, restart with
+`python agents.py --lan-address YOUR_LOCAL_IPV4` through the same uv command.
 
-   For the switch, run the same command on its receiver with TCP port 45839,
-   a distinct display name, and the receiver and controller IPs.
-4. From the other PC, run this with the actual host address and confirm
-   `TcpTestSucceeded : True`.
+### Smoke test both directions
 
-   ```powershell
-   Test-NetConnection -ComputerName 192.168.1.20 -Port 45840
-   ```
-
-5. On the host, select **Copy new pairing code** and transfer the code
-   directly to the intended PC. On that PC, enter its own name, paste the
-   code, and select **Join directory**. The code expires in 10 minutes and
-   works once. Both PCs should show **Online** and **Ready**. Future launches
-   remember the membership.
-6. To add more PCs, update the host's **Allowed peer IPv4 addresses** and
-   its firewall rule, then generate a code for each PC. The directory listens
-   on the selected Wi-Fi address. The browser dashboard and MCP server stay
-   local to each PC.
-
-The host stores its identity and SQLite task history in
-`%LOCALAPPDATA%\CodexAgentNetwork`. The membership settings use user-bound
-Windows data protection. Keep the state folder private. Use **Stop agent
-utility** or press **Ctrl+C** to stop the worker and keep the registration.
-A running task whose worker stops is marked failed after its deadline.
-
-### Smoke test the browser and MCP
-
-1. On PC A, select **Summarize sample** in PC B's row. Verify that the task
-   gets an ID and reaches **completed**. Select **View** and check for PC B's
-   marker. Repeat from PC B to PC A and check for PC A's marker.
-2. Register the local MCP server from the project folder on **each** PC. The
-   absolute paths let Codex start it from any workspace.
+1. In PC A’s dashboard, select **Summarize sample** next to PC B and open the
+   result in **Activity**. Repeat from PC B to PC A. Each computer starts
+   with the bundled `agent-sample.txt`. To tell the results apart, choose
+   different files under **Settings → Local sample**. The receiver sends the
+   contents of the chosen UTF-8 file (up to 16 KB) to Codex using a read-only
+   SDK thread.
+2. To delegate from Codex, register the local MCP server once from the project
+   directory on each PC. Absolute paths let Codex start the server from any
+   workspace:
 
    ```powershell
    $agentPython = (Resolve-Path '.venv\Scripts\python.exe').Path
@@ -215,11 +190,14 @@ A running task whose worker stops is marked failed after its deadline.
    codex mcp list
    ```
 
-3. Restart Codex on PC A in the desktop app or interactive terminal. Ask it
-   to use `agent_network` to list PCs, submit a sample summary to PC B, and
-   get the result by task ID. Approve the MCP call if prompted. If the task is
-   queued or running, have Codex check the same ID again after a few seconds.
-   Verify PC B's sample marker in the response. Repeat from PC B to PC A.
+3. Start a fresh interactive Codex session on PC A. Ask Codex to use
+   `agent_network` to send a sample summary task to PC B and fetch the result
+   by task ID. Approve the MCP call if prompted. Repeat from PC B to PC A.
+
+The host keeps task history in `%LOCALAPPDATA%\CodexAgentNetwork`. To stop the
+local service and retain the connection, use **Stop** in the browser or press
+**Ctrl+C** in PowerShell. A running task whose worker stops is marked failed
+after its deadline.
 
 Tailscale, phone chat notifications, and additional agent runtimes are
 follow-on integrations.

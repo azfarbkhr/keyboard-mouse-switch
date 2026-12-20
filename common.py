@@ -48,11 +48,11 @@ def messages(sock):
             raise ValueError("Message too large")
 
 
-def pinned_socket(host, port, pin):
+def pinned_socket(host, port, pin, source=None):
     pin = normalize_fingerprint(pin)
     if len(pin) != 64 or any(c not in "0123456789ABCDEF" for c in pin):
         raise ValueError("Certificate fingerprint must contain 64 hex characters")
-    raw = socket.create_connection((host, port), timeout=5)
+    raw = socket.create_connection((host, port), timeout=5, source_address=(source, 0) if source else None)
     sock = raw
     try:
         raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)

@@ -11,21 +11,13 @@ import time
 import uuid
 from contextlib import closing
 
+from agent_lan import PAIR_SECONDS, Inbox, choose_interface, valid_name
 from common import messages, pinned_socket, send
 from identity import setup_identity
-from invite import make_invite
 
 PORT = 45840
 LEASE_SECONDS = 240
 ONLINE_SECONDS = 12
-
-
-def allowed_addresses(host, peers):
-    local = ipaddress.IPv4Address(host)
-    allowed = {str(ipaddress.IPv4Address(peer)) for peer in peers} | {str(local)}
-    if not local.is_loopback and len(allowed) == 1:
-        raise ValueError("Enter at least one other PC's IPv4 address.")
-    return allowed
 
 
 def new_profile(host, port, pin):
@@ -34,8 +26,19 @@ def new_profile(host, port, pin):
 
 
 def request(profile, action, **fields):
-    with pinned_socket(profile["host"], profile["port"], profile["pin"]) as sock:
-        send(sock, {"action": action, "id": profile["id"], "token": profile["token"], **fields})
+    return exchange(profile, action, id=profile["id"], token=profile["token"], **fields)
+
+
+def exchange(peer, action, **fields):
+    host = ipaddress.IPv4Address(peer["host"])
+    source = None
+    if not host.is_loopback:
+        interface = choose_interface(peer.get("local_address"))
+        if not interface or host not in interface.network:
+            raise ValueError("This peer is outside the active local network.")
+        source = str(interface.ip)
+    with pinned_socket(str(host), peer["port"], peer["pin"], source=source) as sock:
+        send(sock, {"action": action, **fields})
         reply = next(messages(sock), None)
     if reply is None:
         raise OSError("Directory closed the connection.")
@@ -44,20 +47,21 @@ def request(profile, action, **fields):
     return reply["data"]
 
 
-class Directory(socketserver.TCPServer):
-    def __init__(self, state_dir, host, port, allowed_peers):
-        host = str(ipaddress.IPv4Address(host))
-        if ipaddress.IPv4Address(host).is_unspecified:
-            raise ValueError("Choose a specific Wi-Fi address.")
-        self.allowed = allowed_addresses(host, allowed_peers)
+class Directory(socketserver.ThreadingTCPServer):
+    daemon_threads = True
+
+    def __init__(self, state_dir, interface, port=PORT):
+        self.network = interface.network
+        self.inbox = Inbox(self.network)
         cert, key, _, self.pin = setup_identity(state_dir, "Codex Network Directory")
         self.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         self.tls.minimum_version = ssl.TLSVersion.TLSv1_2
         self.tls.load_cert_chain(cert, key)
         self.database = state_dir / "directory.sqlite3"
-        self.invitation = None
+        self.offers = {}
+        self.active = False
         self.lock = threading.Lock()
-        super().__init__((host, port), DirectoryRequest, bind_and_activate=False)
+        super().__init__((str(interface.ip), port), DirectoryRequest, bind_and_activate=False)
         if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
             self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         try:
@@ -87,21 +91,27 @@ class Directory(socketserver.TCPServer):
         return db
 
     def verify_request(self, _request, address):
-        return address[0] in self.allowed
+        return ipaddress.IPv4Address(address[0]) in self.network
 
     def close(self):
         self.shutdown()
         self.server_close()
         self.thread.join()
 
-    def invite(self):
-        with self.lock:
-            secret = secrets.token_urlsafe(24)
-            self.invitation = (secret, time.time() + 600)
-            return make_invite("agents", *self.server_address, self.pin, secret)
+    def offer(self, host):
+        if not isinstance(host, str) or ipaddress.IPv4Address(host) not in self.network:
+            raise ValueError("The other PC must be on this local subnet.")
+        now = time.monotonic()
+        self.offers = {key: value for key, value in self.offers.items() if value[1] > now}
+        if len(self.offers) >= 32:
+            raise ValueError("There are too many outstanding connection requests.")
+        ticket = secrets.token_urlsafe(24)
+        self.offers[ticket] = (host, now + PAIR_SECONDS)
+        address, port = self.server_address
+        return {"host": address, "port": port, "pin": self.pin, "ticket": ticket}
 
     def register(self, db, peer_id, token, name):
-        if not isinstance(name, str) or not 1 <= len(name.strip()) <= 48:
+        if not valid_name(name):
             raise ValueError("Enter a machine name of 1–48 characters.")
         if not isinstance(peer_id, str) or uuid.UUID(hex=peer_id).hex != peer_id:
             raise ValueError("Invalid machine ID.")
@@ -115,27 +125,38 @@ class Directory(socketserver.TCPServer):
         with self.lock, closing(self.connect()) as db, db:
             self.register(db, profile["id"], profile["token"], name)
 
-    def dispatch(self, msg):
+    def dispatch(self, msg, source):
         if not isinstance(msg, dict):
             raise ValueError("Invalid request.")
         action, peer_id, token = msg.get("action"), msg.get("id"), msg.get("token")
+        if action in ("connection_request", "connection_status", "connection_cancel"):
+            return self.inbox.dispatch(msg, source)
         if not isinstance(peer_id, str) or not isinstance(token, str):
             raise ValueError("Invalid membership.")
         with self.lock, closing(self.connect()) as db, db:
+            if not self.active:
+                raise ValueError("This PC is available for pairing. Its task directory is offline.")
+            member = db.execute("SELECT token FROM peers WHERE id = ?", (peer_id,)).fetchone()
+            authenticated = member and hmac.compare_digest(member["token"].encode(), token.encode())
             if action == "join":
-                invitation = msg.get("invitation", "")
-                if (not self.invitation or self.invitation[1] < time.time()
-                        or not isinstance(invitation, str)
-                        or not hmac.compare_digest(invitation.encode(), self.invitation[0].encode())):
-                    raise ValueError("Pairing code expired or was already used. Copy a fresh code.")
+                if authenticated:
+                    return None
+                ticket = msg.get("ticket")
+                offer = self.offers.get(ticket) if isinstance(ticket, str) else None
+                if not offer or offer[0] != source or offer[1] < time.monotonic():
+                    raise ValueError("This connection offer expired. Send a new request.")
                 self.register(db, peer_id, token, msg.get("name"))
                 db.commit()
-                self.invitation = None
+                del self.offers[ticket]
                 return None
 
-            member = db.execute("SELECT token FROM peers WHERE id = ?", (peer_id,)).fetchone()
-            if not member or not hmac.compare_digest(member["token"].encode(), token.encode()):
+            if not authenticated:
                 raise ValueError("Directory membership rejected.")
+            if action == "offer":
+                return self.offer(msg.get("host"))
+            if action == "leave":
+                db.execute("DELETE FROM peers WHERE id = ?", (peer_id,))
+                return None
 
             now = time.time()
             db.execute("""UPDATE tasks SET status = 'failed', result = 'Worker stopped reporting before the deadline.'
@@ -207,7 +228,7 @@ class DirectoryRequest(socketserver.BaseRequestHandler):
         try:
             with self.server.tls.wrap_socket(self.request, server_side=True) as sock:
                 try:
-                    data = self.server.dispatch(next(messages(sock), None))
+                    data = self.server.dispatch(next(messages(sock), None), self.client_address[0])
                     send(sock, {"data": data})
                 except (ValueError, sqlite3.IntegrityError) as exc:
                     send(sock, {"error": str(exc)})

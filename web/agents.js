@@ -1,206 +1,227 @@
 const $ = (id) => document.getElementById(id);
 const key = document.querySelector('meta[name="local-key"]').content;
 let loaded = false;
+let localAddress = "";
 let selectedTask = null;
 let closed = false;
-let updating = false;
-let wasHosting = false;
-let displayedAddresses;
+let mutating = false;
+let page = "devices";
+let refreshId = 0;
+let firewallNoticeUntil = 0;
 
 async function api(path, data) {
   const response = await fetch("/api/" + path, {
     method: data ? "POST" : "GET",
     headers: {"X-Local-Key": key, "Content-Type": "application/json"},
     body: data ? JSON.stringify(data) : undefined,
+    signal: AbortSignal.timeout(9000),
   });
   if (!response.ok) {
     const error = await response.json().catch(() => ({}));
-    throw new Error(typeof error.detail === "string" ? error.detail : "Check your setup fields and try again.");
+    throw new Error(typeof error.detail === "string" ? error.detail : "Could not complete this request.");
   }
   return response.json();
 }
 
-function showError(message) {
-  $("error").textContent = message;
-  $("error").hidden = !message;
+function text(element, value) {
+  if (element.textContent !== value) element.textContent = value;
+}
+
+function message(id, value) {
+  text($(id), value);
+  $(id).hidden = !value;
 }
 
 function run(action) {
   return async () => {
-    if (updating) return;
-    updating = true;
-    showError("");
+    if (mutating || closed) return;
+    mutating = true;
+    message("error", "");
     try {
       await action();
       if (!closed) await refresh();
-    } catch (err) {
-      showError(err.message);
+    } catch (error) {
+      message("error", error.message);
     } finally {
-      updating = false;
+      mutating = false;
     }
   };
 }
 
-function cell(row, text) {
-  const td = row.insertCell();
-  if (text !== undefined) td.textContent = text;
-  return td;
-}
-
-function button(label, action) {
+function button(label, action, primary = false) {
   const element = document.createElement("button");
   element.textContent = label;
+  if (primary) element.className = "primary";
   element.onclick = run(action);
   return element;
 }
 
-function updateTable(id, data, populate) {
-  const table = $(id);
-  const fingerprint = JSON.stringify(data);
-  if (table.dataset.rows === fingerprint) return;
-  const rows = document.createDocumentFragment();
-  for (const dataRow of data) {
-    const row = document.createElement("tr");
-    populate(row, dataRow);
-    rows.append(row);
-  }
-  table.replaceChildren(rows);
-  table.dataset.rows = fingerprint;
+function deviceRow(name, label, buttons = []) {
+  const row = document.createElement("div");
+  row.className = "device-row";
+  const icon = document.createElement("div");
+  icon.className = "device-symbol";
+  icon.setAttribute("aria-hidden", "true");
+  const info = document.createElement("div");
+  info.className = "device-info";
+  const title = document.createElement("strong");
+  title.textContent = name;
+  const detail = document.createElement("small");
+  detail.textContent = label;
+  info.append(title, detail);
+  const actions = document.createElement("div");
+  actions.className = "device-actions";
+  actions.append(...buttons);
+  row.append(icon, info, actions);
+  return row;
 }
 
-function showLocalAddresses(addresses) {
-  const fingerprint = JSON.stringify(addresses);
-  if (displayedAddresses === fingerprint) return;
-  displayedAddresses = fingerprint;
+function render(id, values, create) {
+  const container = $(id);
+  const version = JSON.stringify(values);
+  if (container.dataset.version === version) return;
+  container.replaceChildren(...values.map(create));
+  container.dataset.version = version;
+}
 
-  const selector = $("address");
-  const previous = selector.value;
-  selector.replaceChildren(...addresses.map((ip) => new Option(ip)));
-  if (addresses.includes(previous)) selector.value = previous;
-  $("host").disabled = !addresses.length;
-
-  const container = $("local-ips");
-  if (!addresses.length) {
-    container.textContent = "No local IPv4 address found.";
-    return;
+function view(name) {
+  page = name;
+  for (const panel of document.querySelectorAll("[data-page]")) panel.hidden = panel.id !== name;
+  for (const tab of document.querySelectorAll("[data-view]")) {
+    if (tab.dataset.view === name) tab.setAttribute("aria-current", "page");
+    else tab.removeAttribute("aria-current");
   }
-  container.replaceChildren(...addresses.map((ip) => {
-    const item = document.createElement("div");
-    item.className = "local-ip";
-    const address = document.createElement("code");
-    address.textContent = ip;
-    const copy = document.createElement("button");
-    copy.textContent = "Copy";
-    copy.setAttribute("aria-label", "Copy " + ip);
-    copy.onclick = async () => {
-      try {
-        await navigator.clipboard.writeText(ip);
-        copy.textContent = "Copied";
-        setTimeout(() => {copy.textContent = "Copy";}, 1500);
-      } catch {
-        showError("Could not use the clipboard. Select and copy the displayed address.");
-      }
-    };
-    item.append(address, copy);
-    return item;
-  }));
+}
+
+function renderDiscovery(local, nearby) {
+  text($("discovery-state"), local.discovery ? "Discovery active" : "Discovery unavailable");
+  text($("discovery-title"), local.discovery ? "Looking for nearby PCs" : "Local discovery is unavailable");
+  text($("discovery-help"), local.discovery
+    ? "Open Codex Network on the other computer. Wi-Fi and Ethernet both work on the same local network."
+    : local.status);
+  $("connection-light").classList.toggle("online", local.discovery);
+  text($("local-name"), local.name);
+  text($("local-address"), local.address);
+  text($("local-ip"), local.address || "Unavailable");
+  localAddress = local.address;
+  $("copy-ip").disabled = !localAddress;
+  text($("worker-state"), local.status);
+  message("notice", local.notice || (Date.now() < firewallNoticeUntil
+    ? "Approve the Windows prompt. Use a Private profile on your trusted network."
+    : ""));
+  $("firewall-controls").hidden = !local.windows;
+  $("lan-shortcut").hidden = !local.windows;
+  $("leave").hidden = !local.member;
+
+  $("request-panel").hidden = !nearby.incoming.length && !nearby.sent;
+  render("requests", nearby.incoming, (row) => deviceRow(row.name, row.source + " · Wants to connect", [
+    button("Decline", () => api("respond", {key: row.key, approved: false})),
+    button("Accept", () => api("respond", {key: row.key, approved: true}), true),
+  ]));
+  $("outgoing").hidden = !nearby.sent;
+  render("outgoing", nearby.sent ? [nearby.sent] : [], (row) => deviceRow(row.name, "Waiting for acceptance", [
+    button("Cancel", () => api("cancel", {})),
+  ]));
+
+  const found = nearby.devices.filter((device) => !local.group || device.group !== local.group);
+  $("discovery-empty").hidden = Boolean(found.length);
+  render("nearby", found.map((device) => ({...device, seen: undefined,
+    connectable: !nearby.sent && !(device.group && local.group),
+  })).sort((a, b) => a.name.localeCompare(b.name)), (device) => deviceRow(
+    device.name, device.host + (device.group ? " · Connected to a network" : " · Available"),
+    device.connectable ? [button("Connect", () => api("connect", {pin: device.pin}), true)] : [],
+  ));
+}
+
+function renderTasks(local, peers, history) {
+  const devices = peers.filter((device) => device.id !== local.member);
+  $("connected-empty").hidden = Boolean(devices.length);
+  render("connected", devices, (peer) => deviceRow(peer.name,
+    !peer.online ? "Offline" : peer.ready ? "Online · Sample ready" : "Online · Sample needed",
+    peer.online && peer.ready ? [button("Summarize sample", async () => {
+      selectedTask = (await api("submit", {target: peer.id})).id;
+      view("activity");
+    })] : [],
+  ));
+
+  const names = new Map(peers.map((peer) => [peer.id, peer.id === local.member ? "This PC" : peer.name]));
+  $("history-empty").hidden = Boolean(history.length);
+  render("history", history.map((task) => ({
+    ...task, from: names.get(task.source) || "Former peer", to: names.get(task.target) || "Former peer",
+  })), (task) => deviceRow(task.from + " → " + task.to, task.status + " · " + task.id, [
+    button("View", async () => {selectedTask = task.id;}),
+  ]));
 }
 
 async function refresh() {
-  const state = await api("state");
-  const status = state.status + (state.endpoint ? " · " + state.endpoint : "");
-  if ($("status").textContent !== status) $("status").textContent = status;
-  showLocalAddresses(state.addresses);
-  $("setup").hidden = Boolean(state.member);
-  $("invitations").hidden = !state.hosted;
-  if (state.hosted && !wasHosting) $("allowed-peers").value = state.allowed_peers;
-  wasHosting = state.hosted;
-  $("leave").hidden = !state.member;
-  $("directory").hidden = !state.member;
+  const ticket = ++refreshId;
+  const [local, nearby] = await Promise.all([api("state"), api("nearby")]);
+  if (closed || ticket !== refreshId) return;
+  renderDiscovery(local, nearby);
   if (!loaded) {
-    $("name").value = state.name;
-    $("workspace").value = state.workspace;
-    $("sample").value = state.sample;
+    $("workspace").value = local.workspace;
+    $("sample").value = local.sample;
     loaded = true;
   }
-  if (!state.member) return;
-  const [peers, history] = await Promise.all([api("peers"), api("history")]);
-  const names = new Map(peers.map((peer) => [peer.id, peer.name]));
-  updateTable("computers", peers.map((peer) => ({...peer, self: state.member === peer.id})), (row, peer) => {
-    cell(row, peer.name + (peer.self ? " (this PC)" : ""));
-    cell(row, peer.online ? "Online" : "Offline");
-    cell(row, peer.online && peer.ready ? "Ready" : "Unavailable");
-    const action = cell(row, "");
-    if (!peer.self && peer.online && peer.ready) {
-      action.append(button("Summarize sample", async () => {
-        const task = await api("submit", {target: peer.id});
-        selectedTask = task.id;
-      }));
+  let peers = [];
+  let history = [];
+  if (local.member) {
+    try {
+      [peers, history] = await Promise.all([api("peers"), api("history")]);
+    } catch {
+      if (ticket === refreshId) text($("worker-state"), "Waiting to reconnect to the network.");
     }
-  });
-  updateTable("history", history.map((task) => ({
-    ...task, from: names.get(task.source) || task.source, to: names.get(task.target) || task.target,
-  })), (row, task) => {
-    cell(row, task.id);
-    cell(row, task.from);
-    cell(row, task.to);
-    cell(row, task.status);
-    cell(row).append(button("View", async () => {selectedTask = task.id;}));
-  });
-  if (selectedTask) {
-    const task = await api("task/" + encodeURIComponent(selectedTask));
+  }
+  if (closed || ticket !== refreshId) return;
+  renderTasks(local, peers, history);
+  if (selectedTask && page === "activity" && peers.length) {
+    const result = await api("task/" + encodeURIComponent(selectedTask));
+    if (ticket !== refreshId) return;
     $("outcome").hidden = false;
-    $("outcome-title").textContent = "Task " + task.id;
-    $("result").textContent = task.result || task.status;
+    text($("outcome-title"), "Task " + result.id);
+    text($("result"), result.result || result.status);
   }
 }
 
-$("host").onclick = run(() => api("host", {
-  name: $("name").value, address: $("address").value, peers: $("peers").value,
-}));
-$("join").onclick = run(async () => {
-  await api("join", {name: $("name").value, code: $("join-code").value});
-  $("join-code").value = "";
+for (const tab of document.querySelectorAll("[data-view]")) tab.onclick = () => view(tab.dataset.view);
+const enableLan = run(async () => {
+  await api("firewall", {});
+  firewallNoticeUntil = Date.now() + 15000;
 });
-$("save").onclick = run(() => api("sample", {workspace: $("workspace").value, sample: $("sample").value}));
-$("save-peers").onclick = run(() => api("allowed-peers", {peers: $("allowed-peers").value}));
+$("lan-shortcut").onclick = enableLan;
+$("firewall").onclick = enableLan;
+$("copy-ip").onclick = run(async () => {
+  await navigator.clipboard.writeText(localAddress);
+  text($("copy-ip"), "Copied");
+  setTimeout(() => text($("copy-ip"), "Copy address"), 1500);
+});
+$("save").onclick = run(async () => {
+  await api("sample", {workspace: $("workspace").value, sample: $("sample").value});
+  text($("save"), "Sample saved");
+  setTimeout(() => text($("save"), "Save sample"), 1800);
+});
 $("leave").onclick = run(async () => {
   await api("leave", {});
-  $("invite").hidden = $("invite-label").hidden = $("outcome").hidden = true;
-  $("invite").value = "";
   selectedTask = null;
-});
-$("copy").onclick = run(async () => {
-  const invite = await api("invite", {});
-  $("invite").value = invite.code;
-  $("invite").hidden = $("invite-label").hidden = false;
-  try {
-    await navigator.clipboard.writeText(invite.code);
-    $("copy").textContent = "Copied";
-    setTimeout(() => {$("copy").textContent = "Copy new pairing code";}, 1500);
-  } catch {
-    $("invite").select();
-  }
+  $("outcome").hidden = true;
+  view("devices");
 });
 $("exit").onclick = run(async () => {
   await api("shutdown", {});
   closed = true;
-  $("status").textContent = "Agent utility stopped. You can close this tab.";
-  for (const element of document.querySelectorAll("button, input, select")) element.disabled = true;
+  message("notice", "Codex Network stopped. You can close this tab.");
+  for (const control of document.querySelectorAll("button, input")) control.disabled = true;
 });
 
 async function poll() {
   if (closed) return;
-  if (!updating) {
-    updating = true;
+  if (!mutating) {
     try {
       await refresh();
-    } catch (err) {
-      $("status").textContent = err.message;
-    } finally {
-      updating = false;
+    } catch (error) {
+      message("error", error.message);
     }
   }
-  setTimeout(poll, 1200);
+  setTimeout(poll, 1300);
 }
 poll();

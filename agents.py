@@ -1,167 +1,313 @@
-"""Open the Codex network dashboard and run the local worker."""
+"""Open the Codex Network dashboard and manage the local discovery service."""
 import argparse
+import ctypes
+import ipaddress
 import os
 import socket
+import subprocess
+import sys
 import threading
+import time
 from pathlib import Path
 
 from fastapi import Body
 
-from agent_directory import Directory, PORT, allowed_addresses, new_profile, request
+from agent_directory import PORT, Directory, exchange, new_profile, request
+from agent_lan import DISCOVERY_PORT, PAIR_SECONDS, Discovery, choose_interface
 from agent_worker import Worker, sample_path
-from invite import read_invite
 from local_web import dashboard, serve_dashboard
 from pairing import read_private_json, write_private_json
-from receiver import local_ips
 
 STATE = Path(os.environ.get("LOCALAPPDATA") or Path.home() / ".local" / "state") / "CodexAgentNetwork"
+APP_FOLDER = Path(__file__).resolve().parent
 
 
 def load_settings(state=STATE):
     return read_private_json(state / "settings.bin", {})
 
 
-def create_app(state_dir=STATE, runner=None):
-    lock = threading.RLock()
-    settings = load_settings(state_dir)
-    directory = None
-    worker = None
-    startup_error = None
+def enable_windows_firewall():
+    if sys.platform != "win32":
+        raise ValueError("The Windows firewall setup is only available on Windows.")
+    script = APP_FOLDER / "enable-agent-network.ps1"
+    arguments = subprocess.list2cmdline(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)])
+    launch = ctypes.windll.shell32.ShellExecuteW
+    launch.restype = ctypes.c_void_p
+    powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    result = launch(None, "runas", str(powershell), arguments, None, 1)
+    if not result or result <= 32:
+        raise ValueError("Windows did not grant permission to enable LAN access.")
 
-    def start_worker():
-        nonlocal worker
-        if worker:
-            worker.close()
-        worker = None
-        if settings.get("profile"):
-            args = (settings["profile"], settings.get("workspace", ""), settings.get("sample", ""))
-            worker = Worker(*args, **({"runner": runner} if runner else {}))
 
-    def save(**updates):
-        nonlocal settings
-        updated = {**settings, **updates}
-        write_private_json(state_dir / "settings.bin", updated)
-        settings = updated
+class AgentNetwork:
+    def __init__(self, state_dir, interface, tcp_port, discovery_port, discovery_target, runner):
+        self.state_dir = state_dir
+        self.settings = load_settings(state_dir)
+        if not self.settings.get("sample") and (APP_FOLDER / "agent-sample.txt").is_file():
+            self.settings.update(workspace=str(APP_FOLDER), sample="agent-sample.txt")
+        self.name = self.settings.get("name", socket.gethostname())
+        self.interface = interface
+        self.directory = None
+        self.discovery = None
+        self.worker = None
+        self.runner = runner
+        self.lock = threading.RLock()
+        self.stop_event = threading.Event()
+        self.outgoing = None
+        self.notice = ""
+        self.error = ""
+        if interface is None:
+            self.error = "No active private IPv4 network found. Connect to your home Wi-Fi or Ethernet and reopen Codex Network."
+        else:
+            try:
+                self.directory = Directory(state_dir, interface, tcp_port)
+                self.discovery = Discovery(interface, self.directory.pin, self.name,
+                                           self.directory.server_address[1], self.group,
+                                           discovery_port, discovery_target)
+            except OSError as exc:
+                self.error = f"Could not start local discovery. Close any other Codex Network window and reopen it. ({exc})"
+        if self.directory and self.settings.get("listen") and self.group() == self.directory.pin:
+            host, port = self.directory.server_address
+            self.save(profile={**self.settings["profile"], "host": host, "port": port, "local_address": host})
+            self.directory.active = True
+        elif self.group() and self.interface:
+            self.save(profile={**self.settings["profile"], "local_address": str(self.interface.ip)})
+        self.start_worker()
+        self.thread = threading.Thread(target=self.watch_connections, daemon=True)
+        self.thread.start()
 
-    def close():
-        if worker:
-            worker.close()
-        if directory:
-            directory.close()
+    def save(self, **updates):
+        updated = {**self.settings, **updates}
+        write_private_json(self.state_dir / "settings.bin", updated)
+        self.settings = updated
 
-    if settings.get("listen"):
-        try:
-            directory = Directory(state_dir, **settings["listen"])
-        except (OSError, ValueError) as exc:
-            startup_error = f"Could not restore directory: {exc}"
-    start_worker()
-    app = dashboard("agents", close)
+    def group(self):
+        return self.settings.get("profile", {}).get("pin", "")
 
-    def profile():
-        if not settings.get("profile"):
-            raise ValueError("Host a directory or join with a pairing code first.")
-        return settings["profile"]
+    def profile(self):
+        member = self.settings.get("profile")
+        if not member:
+            raise ValueError("Connect to another PC in the Codex Network dashboard first.")
+        return member
+
+    def start_worker(self):
+        if self.worker:
+            self.worker.close()
+            self.worker = None
+        if self.group():
+            args = (self.profile(), self.settings.get("workspace", ""), self.settings.get("sample", ""))
+            self.worker = Worker(*args, **({"runner": self.runner} if self.runner else {}))
+
+    def require_discovery(self):
+        if self.discovery is None:
+            raise ValueError(self.error or "Local discovery is unavailable.")
+
+    def become_host(self):
+        if not self.group():
+            member = new_profile(*self.directory.server_address, self.directory.pin)
+            member["local_address"] = str(self.interface.ip)
+            self.directory.enroll_host(member, self.name)
+            self.save(profile=member, name=self.name, listen=True)
+            self.directory.active = True
+            self.start_worker()
+
+    def join(self, offer):
+        if self.group():
+            raise ValueError("Leave the current network before joining another one.")
+        if ipaddress.IPv4Address(offer["host"]) not in self.interface.network:
+            raise ValueError("The directory must be on this local subnet.")
+        member = new_profile(offer["host"], offer["port"], offer["pin"])
+        member["local_address"] = str(self.interface.ip)
+        request(member, "join", ticket=offer["ticket"], name=self.name)
+        self.save(profile=member, name=self.name, listen=None)
+        self.start_worker()
+
+    def connect(self, pin):
+        self.require_discovery()
+        device = next((item for item in self.discovery.nearby() if item["pin"] == pin), None)
+        if device is None:
+            raise ValueError("That PC is no longer visible. Make sure Codex Network is open on it.")
+        device = {**device, "local_address": str(self.interface.ip)}
+        with self.lock:
+            if self.outgoing:
+                raise ValueError("Wait for the current request or cancel it first.")
+            if device["group"] and self.group():
+                raise ValueError("Both PCs already belong to a network. Leave one network first to connect.")
+            if not device["group"]:
+                self.become_host()
+                offer = request(self.profile(), "offer", host=device["host"])
+            else:
+                offer = None
+            response = exchange(device, "connection_request", name=self.name, offer=offer)
+            self.outgoing = {**device, "key": response["key"], "expires": time.monotonic() + PAIR_SECONDS}
+            self.notice = ""
+
+    def respond(self, key, approved):
+        self.require_discovery()
+        with self.lock:
+            incoming = self.directory.inbox.take(key)
+            answer = None
+            try:
+                if approved:
+                    if incoming["offer"]:
+                        self.join(incoming["offer"])
+                    else:
+                        self.become_host()
+                        answer = request(self.profile(), "offer", host=incoming["source"])
+                    self.notice = f"Accepted the request from {incoming['name']}."
+            except (OSError, ValueError):
+                self.directory.inbox.retry(key)
+                raise
+            self.directory.inbox.resolve(key, approved, answer)
+
+    def watch_connections(self):
+        while not self.stop_event.wait(1):
+            with self.lock:
+                try:
+                    self.check_outgoing()
+                    self.refresh_saved_address()
+                except (OSError, ValueError):
+                    # A sleeping PC may come back within the request window.
+                    continue
+
+    def check_outgoing(self):
+        pending = self.outgoing
+        if pending is None:
+            return
+        if pending["expires"] <= time.monotonic():
+            self.notice = f"The request to {pending['name']} expired."
+            self.outgoing = None
+            return
+        result = exchange(pending, "connection_status", key=pending["key"])
+        status = result["status"]
+        if status in ("pending", "processing"):
+            return
+        if status == "accepted" and result["offer"]:
+            try:
+                self.join(result["offer"])
+            except ValueError as exc:
+                self.notice = str(exc)
+                self.outgoing = None
+                return
+        self.notice = f"{pending['name']} {status} the request." if status != "expired" else "The connection request expired."
+        self.outgoing = None
+
+    def refresh_saved_address(self):
+        if not self.group() or not self.discovery or self.settings.get("listen"):
+            return
+        member = self.profile()
+        for peer in self.discovery.nearby():
+            if peer["pin"] == member["pin"] and (peer["host"], peer["port"]) != (member["host"], member["port"]):
+                updated = {**member, "host": peer["host"], "port": peer["port"]}
+                request(updated, "peers")  # Verify the pinned directory before saving the new route.
+                self.save(profile=updated)
+                self.start_worker()
+                break
+
+    def leave(self):
+        with self.lock:
+            if self.group() and not self.settings.get("listen"):
+                try:
+                    request(self.profile(), "leave")
+                except (OSError, ValueError):
+                    pass
+            self.save(profile={}, listen=None)
+            if self.directory:
+                self.directory.active = False
+            self.outgoing = None
+            self.notice = ""
+            self.start_worker()
+
+    def close(self):
+        self.stop_event.set()
+        self.thread.join()
+        if self.worker:
+            self.worker.close()
+        if self.discovery:
+            self.discovery.close()
+        if self.directory:
+            self.directory.close()
+
+
+def create_app(state_dir=STATE, runner=None, *, interface=None, lan_address=None,
+               tcp_port=PORT, discovery_port=DISCOVERY_PORT, discovery_target=None):
+    network = AgentNetwork(state_dir, interface or choose_interface(lan_address), tcp_port,
+                           discovery_port, discovery_target, runner)
+    app = dashboard("agents", network.close)
 
     @app.get("/api/state")
     def state():
-        with lock:
-            return {
-                "hosted": directory is not None,
-                "member": settings.get("profile", {}).get("id"),
-                "name": settings.get("name", socket.gethostname()),
-                "workspace": settings.get("workspace", ""),
-                "sample": settings.get("sample", ""),
-                "status": startup_error or (worker.status if worker else "Choose how to connect to a directory."),
-                "addresses": local_ips(),
-                "endpoint": (f"{profile()['host']}:{profile()['port']}" if settings.get("profile") else None),
-                "allowed_peers": ", ".join((settings.get("listen") or {}).get("allowed_peers", [])),
-            }
+        settings = network.settings
+        return {
+            "member": settings.get("profile", {}).get("id"),
+            "group": settings.get("profile", {}).get("pin"),
+            "name": network.name,
+            "workspace": settings.get("workspace", ""),
+            "sample": settings.get("sample", ""),
+            "address": str(network.interface.ip) if network.interface else "",
+            "discovery": network.discovery is not None,
+            "notice": network.notice,
+            "status": network.error or (network.worker.status if network.worker else "Looking for nearby PCs"),
+            "windows": sys.platform == "win32",
+        }
 
-    @app.post("/api/host")
-    def host(name: str = Body(), address: str = Body(), peers: str = Body(""), port: int = Body(PORT)):
-        nonlocal directory, startup_error
-        with lock:
-            if settings.get("profile") or directory:
-                raise ValueError("Leave the current directory first.")
-            listen = {"host": address, "port": port, "allowed_peers": peers.replace(",", " ").split()}
-            new_directory = Directory(state_dir, **listen)
-            try:
-                member = new_profile(*new_directory.server_address, new_directory.pin)
-                new_directory.enroll_host(member, name)
-                listen["port"] = member["port"]
-                save(profile=member, name=name, listen=listen)
-            except BaseException:
-                new_directory.close()
-                raise
-            directory = new_directory
-            startup_error = None
-            start_worker()
+    @app.get("/api/nearby")
+    def nearby():
+        outgoing = network.outgoing
+        return {
+            "devices": network.discovery.nearby() if network.discovery else [],
+            "incoming": [
+                {key: row[key] for key in ("key", "name", "source")}
+                for row in network.directory.inbox.pending()
+            ] if network.directory else [],
+            "sent": {key: outgoing[key] for key in ("pin", "name")} if outgoing else None,
+        }
 
-    @app.post("/api/join")
-    def join(name: str = Body(), code: str = Body()):
-        nonlocal startup_error
-        with lock:
-            if settings.get("profile"):
-                raise ValueError("Leave the current directory first.")
-            host, port, pin, invitation = read_invite(code, "agents")
-            member = new_profile(host, port, pin)
-            request(member, "join", invitation=invitation, name=name)
-            save(profile=member, name=name, listen=None)
-            startup_error = None
-            start_worker()
+    @app.post("/api/connect")
+    def connect(pin: str = Body(embed=True)):
+        network.connect(pin)
+
+    @app.post("/api/respond")
+    def respond(key: str = Body(), approved: bool = Body()):
+        network.respond(key, approved)
+
+    @app.post("/api/cancel")
+    def cancel():
+        with network.lock:
+            if network.outgoing:
+                exchange(network.outgoing, "connection_cancel", key=network.outgoing["key"])
+                network.outgoing = None
 
     @app.post("/api/leave")
     def leave():
-        nonlocal directory, worker, startup_error
-        with lock:
-            save(profile={}, listen=None)
-            if worker:
-                worker.close()
-                worker = None
-            if directory:
-                directory.close()
-                directory = None
-            startup_error = None
+        network.leave()
 
-    @app.post("/api/invite")
-    def invite():
-        with lock:
-            if directory is None:
-                raise ValueError("Only the directory host can issue a pairing code.")
-            return {"code": directory.invite()}
-
-    @app.post("/api/allowed-peers")
-    def configure_allowed_peers(peers: str = Body(embed=True)):
-        with lock:
-            if directory is None:
-                raise ValueError("Only the directory host can update the allowed PCs.")
-            addresses = peers.replace(",", " ").split()
-            updated = allowed_addresses(directory.server_address[0], addresses)
-            save(listen={**settings["listen"], "allowed_peers": addresses})
-            directory.allowed = updated
+    @app.post("/api/firewall")
+    def firewall():
+        enable_windows_firewall()
 
     @app.post("/api/sample")
     def configure_sample(workspace: str = Body(), sample: str = Body()):
         root, sample_file = sample_path(workspace, sample)
-        with lock:
-            save(workspace=str(root), sample=str(sample_file.relative_to(root)))
-            start_worker()
+        with network.lock:
+            network.save(workspace=str(root), sample=str(sample_file.relative_to(root)))
+            network.start_worker()
 
     @app.get("/api/peers")
     def peers():
-        return request(profile(), "peers")
+        return request(network.profile(), "peers")
 
     @app.get("/api/history")
     def history():
-        return request(profile(), "history")
+        return request(network.profile(), "history")
 
     @app.get("/api/task/{task_id}")
     def task(task_id: str):
-        return request(profile(), "status", task_id=task_id)
+        return request(network.profile(), "status", task_id=task_id)
 
     @app.post("/api/submit")
     def submit(target: str = Body(embed=True)):
-        return request(profile(), "submit", target=target)
+        return request(network.profile(), "submit", target=target)
 
     return app
 
@@ -170,9 +316,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=0, help="Local dashboard port")
     parser.add_argument("--state-dir", type=Path, default=STATE, help="State directory for this instance")
+    parser.add_argument("--lan-address", help="Use a specific local private IPv4 address")
     parser.add_argument("--no-browser", action="store_true")
     args = parser.parse_args()
-    serve_dashboard(create_app(args.state_dir), args.port, not args.no_browser)
+    serve_dashboard(create_app(args.state_dir, lan_address=args.lan_address), args.port, not args.no_browser)
 
 
 if __name__ == "__main__":

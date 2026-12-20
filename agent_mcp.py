@@ -35,7 +35,7 @@ def create_server(state_dir):
     def profile():
         member = load_settings(state_dir).get("profile")
         if not member:
-            raise ValueError("Open the Codex Network dashboard and host or join a directory first.")
+            raise ValueError("Connect to another PC in the Codex Network dashboard first.")
         return member
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
